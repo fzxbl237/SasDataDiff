@@ -5567,7 +5567,7 @@ dependencies = [
 
 [[package]]
 name = "sas-data-diff"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "embed-resource",
  "encoding_rs",
