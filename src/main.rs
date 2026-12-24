@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod sas_format;
+
+use sas_format::SasFormat;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -77,6 +80,7 @@ impl Cell {
 #[derive(Default)]
 struct Dataset {
     names: Vec<String>,
+    formats: Vec<Option<SasFormat>>,
     columns: Vec<Vec<Cell>>,
     rows: usize,
 }
@@ -113,12 +117,39 @@ struct AlignedColumn {
     changed_cells: usize,
 }
 
+fn parse_numeric_tolerance(raw: &str) -> Result<f64, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0.0);
+    }
+    let value = trimmed
+        .parse::<f64>()
+        .map_err(|_| "请输入有效数字（如 0.000001 或 1e-6）")?;
+    if !value.is_finite() {
+        return Err("精度必须是有限数值");
+    }
+    if value < 0.0 {
+        return Err("精度不能为负数");
+    }
+    Ok(value)
+}
+
+fn cells_equal(left: &Cell, right: &Cell, tolerance: f64) -> bool {
+    match (left, right) {
+        (Cell::Number(a), Cell::Number(b)) => {
+            a == b || (tolerance > 0.0 && a.is_finite() && b.is_finite() && (a - b).abs() < tolerance)
+        }
+        _ => left == right,
+    }
+}
+
 struct DiffData {
     left: Dataset,
     right: Dataset,
     columns: Vec<AlignedColumn>,
     col_index_by_upper: HashMap<String, usize>,
     row_diffs: Vec<RowDiff>,
+    numeric_tolerance: f64,
     diff_count: usize,
     changed_cells: usize,
     left_only_rows: usize,
@@ -130,7 +161,12 @@ struct DiffData {
 }
 
 impl DiffData {
+    #[cfg(test)]
     fn build(left: Dataset, right: Dataset) -> Self {
+        Self::build_with_tolerance(left, right, 0.0)
+    }
+
+    fn build_with_tolerance(left: Dataset, right: Dataset, tolerance: f64) -> Self {
         let mut columns: Vec<_> = left.names.iter().enumerate().map(|(index, name)| {
             AlignedColumn {
                 name: name.clone(),
@@ -156,9 +192,46 @@ impl DiffData {
             }
         }
 
-        let common_rows = left.rows.min(right.rows);
-        let total_rows = left.rows.max(right.rows);
-        let row_len_diff = left.rows.abs_diff(right.rows);
+        let col_index_by_upper: HashMap<String, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| (column.name.to_ascii_uppercase(), index))
+            .collect();
+
+        let mut data = Self {
+            left,
+            right,
+            columns,
+            col_index_by_upper,
+            row_diffs: Vec::new(),
+            numeric_tolerance: tolerance.max(0.0),
+            diff_count: 0,
+            changed_cells: 0,
+            left_only_rows: 0,
+            right_only_rows: 0,
+            changed_rows: 0,
+            left_only_cols: 0,
+            right_only_cols: 0,
+            changed_cols: 0,
+        };
+        data.recompute_diffs();
+        data
+    }
+
+    fn set_tolerance(&mut self, tolerance: f64) {
+        let tolerance = tolerance.max(0.0);
+        if (self.numeric_tolerance - tolerance).abs() == 0.0 && self.numeric_tolerance.to_bits() == tolerance.to_bits() {
+            return;
+        }
+        self.numeric_tolerance = tolerance;
+        self.recompute_diffs();
+    }
+
+    fn recompute_diffs(&mut self) {
+        let tolerance = self.numeric_tolerance;
+        let common_rows = self.left.rows.min(self.right.rows);
+        let total_rows = self.left.rows.max(self.right.rows);
+        let row_len_diff = self.left.rows.abs_diff(self.right.rows);
 
         let mut diff_count = 0;
         let mut changed_cells = 0;
@@ -166,13 +239,16 @@ impl DiffData {
         let mut right_only_cols = 0;
         let mut changed_cols = 0;
 
-        for column in &mut columns {
+        for column in &mut self.columns {
             match (column.left, column.right) {
                 (Some(left_ix), Some(right_ix)) => {
-                    let left_col = &left.columns[left_ix];
-                    let right_col = &right.columns[right_ix];
-                    let changed_on_common = left_col.iter().zip(right_col)
-                        .filter(|(lv, rv)| lv != rv).count();
+                    let left_col = &self.left.columns[left_ix];
+                    let right_col = &self.right.columns[right_ix];
+                    let changed_on_common = left_col
+                        .iter()
+                        .zip(right_col)
+                        .filter(|(lv, rv)| !cells_equal(lv, rv, tolerance))
+                        .count();
                     column.changed_cells = changed_on_common;
                     column.diff = if changed_on_common > 0 {
                         changed_cols += 1;
@@ -185,15 +261,15 @@ impl DiffData {
                 }
                 (Some(_), None) => {
                     column.diff = ColumnDiff::LeftOnly;
-                    column.changed_cells = left.rows;
+                    column.changed_cells = self.left.rows;
                     left_only_cols += 1;
-                    diff_count += left.rows;
+                    diff_count += self.left.rows;
                 }
                 (None, Some(_)) => {
                     column.diff = ColumnDiff::RightOnly;
-                    column.changed_cells = right.rows;
+                    column.changed_cells = self.right.rows;
                     right_only_cols += 1;
-                    diff_count += right.rows;
+                    diff_count += self.right.rows;
                 }
                 (None, None) => {
                     column.diff = ColumnDiff::Same;
@@ -205,52 +281,48 @@ impl DiffData {
         let mut left_only_rows = 0;
         let mut right_only_rows = 0;
         let mut changed_rows = 0;
-        let row_diffs = (0..total_rows).map(|row| {
-            if row >= right.rows {
-                left_only_rows += 1;
-                RowDiff::LeftOnly
-            } else if row >= left.rows {
-                right_only_rows += 1;
-                RowDiff::RightOnly
-            } else {
-                debug_assert!(row < common_rows);
-                let any_changed = columns.iter().any(|column| {
-                    matches!(
-                        (column.left, column.right),
-                        (Some(left_ix), Some(right_ix))
-                            if left.columns[left_ix][row] != right.columns[right_ix][row]
-                    )
-                });
-                if any_changed {
-                    changed_rows += 1;
-                    RowDiff::Changed
+        let left = &self.left;
+        let right = &self.right;
+        let columns = &self.columns;
+        self.row_diffs = (0..total_rows)
+            .map(|row| {
+                if row >= right.rows {
+                    left_only_rows += 1;
+                    RowDiff::LeftOnly
+                } else if row >= left.rows {
+                    right_only_rows += 1;
+                    RowDiff::RightOnly
                 } else {
-                    RowDiff::Same
+                    debug_assert!(row < common_rows);
+                    let any_changed = columns.iter().any(|column| {
+                        matches!(
+                            (column.left, column.right),
+                            (Some(left_ix), Some(right_ix))
+                                if !cells_equal(
+                                    &left.columns[left_ix][row],
+                                    &right.columns[right_ix][row],
+                                    tolerance,
+                                )
+                        )
+                    });
+                    if any_changed {
+                        changed_rows += 1;
+                        RowDiff::Changed
+                    } else {
+                        RowDiff::Same
+                    }
                 }
-            }
-        }).collect();
-
-        let col_index_by_upper: HashMap<String, usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| (column.name.to_ascii_uppercase(), index))
+            })
             .collect();
 
-        Self {
-            left,
-            right,
-            columns,
-            col_index_by_upper,
-            row_diffs,
-            diff_count,
-            changed_cells,
-            left_only_rows,
-            right_only_rows,
-            changed_rows,
-            left_only_cols,
-            right_only_cols,
-            changed_cols,
-        }
+        self.diff_count = diff_count;
+        self.changed_cells = changed_cells;
+        self.left_only_rows = left_only_rows;
+        self.right_only_rows = right_only_rows;
+        self.changed_rows = changed_rows;
+        self.left_only_cols = left_only_cols;
+        self.right_only_cols = right_only_cols;
+        self.changed_cols = changed_cols;
     }
 
     fn rows(&self) -> usize {
@@ -270,13 +342,68 @@ impl DiffData {
         }
     }
 
+    fn column_formats(&self, column: usize) -> (Option<&SasFormat>, Option<&SasFormat>) {
+        let column = &self.columns[column];
+        (
+            column.left.and_then(|index| self.left.formats.get(index)).and_then(Option::as_ref),
+            column.right.and_then(|index| self.right.formats.get(index)).and_then(Option::as_ref),
+        )
+    }
+
+    fn format_cell_value(cell: &Cell, fmt: Option<&SasFormat>) -> String {
+        match cell {
+            Cell::Number(value) => fmt
+                .and_then(|f| f.format_number(*value))
+                .unwrap_or_else(|| value.to_string()),
+            other => other.display(),
+        }
+    }
+
+    fn formatted_pair(&self, row: usize, column: usize) -> (Option<String>, Option<String>) {
+        let (left, right) = self.cells(row, column);
+        let (left_fmt, right_fmt) = self.column_formats(column);
+        let diff = self.cell_diff(row, column);
+        let mut left_str = left.map(|cell| {
+            let fmt = if diff == CellDiff::Same {
+                left_fmt.or(right_fmt)
+            } else {
+                left_fmt
+            };
+            Self::format_cell_value(cell, fmt)
+        });
+        let mut right_str = right.map(|cell| {
+            let fmt = if diff == CellDiff::Same {
+                right_fmt.or(left_fmt)
+            } else {
+                right_fmt
+            };
+            Self::format_cell_value(cell, fmt)
+        });
+        if diff == CellDiff::Changed
+            && let (Some(Cell::Number(a)), Some(Cell::Number(b))) = (left, right)
+            && let (Some(ls), Some(rs)) = (&left_str, &right_str)
+            && ls == rs
+        {
+            left_str = Some(format!("{ls} ({a})"));
+            right_str = Some(format!("{rs} ({b})"));
+        }
+        (left_str, right_str)
+    }
+
     fn filter_cell_value(&self, row: usize, column: usize) -> String {
-        match self.cells(row, column) {
-            (Some(l), Some(r)) if l == r => l.display(),
-            (Some(l), Some(r)) => format!("{} → {}", l.display(), r.display()),
-            (Some(l), None) => l.display(),
-            (None, Some(r)) => r.display(),
-            (None, None) => String::new(),
+        let diff = self.cell_diff(row, column);
+        let (left, right) = self.formatted_pair(row, column);
+        match (diff, left, right) {
+            (CellDiff::Same, Some(l), _) => l,
+            (CellDiff::Same, None, _) => String::new(),
+            (CellDiff::LeftOnly, Some(l), _) => l,
+            (CellDiff::RightOnly, _, Some(r)) => r,
+            (CellDiff::Changed, Some(l), Some(r)) => format!("{l} → {r}"),
+            (_, l, r) => format!(
+                "{} → {}",
+                l.unwrap_or_else(|| "[不存在]".into()),
+                r.unwrap_or_else(|| "[不存在]".into()),
+            ),
         }
     }
 
@@ -300,7 +427,7 @@ impl DiffData {
 
     fn cell_diff(&self, row: usize, column: usize) -> CellDiff {
         match self.cells(row, column) {
-            (Some(left), Some(right)) if left == right => CellDiff::Same,
+            (Some(left), Some(right)) if cells_equal(left, right, self.numeric_tolerance) => CellDiff::Same,
             (None, None) => CellDiff::Same,
             (Some(_), None) => CellDiff::LeftOnly,
             (None, Some(_)) => CellDiff::RightOnly,
@@ -380,10 +507,6 @@ impl DiffPalette {
             },
         }
     }
-}
-
-fn display_cell(cell: Option<&Cell>) -> String {
-    cell.map_or_else(|| "[不存在]".into(), Cell::display)
 }
 
 fn is_invisible_tag_char(ch: char) -> bool {
@@ -568,10 +691,15 @@ fn build_detail_segments(chars: &[(char, bool)]) -> Vec<DetailSegment> {
     segments
 }
 
-fn build_single_detail_side(cell: Option<&Cell>, mark_all_changed: bool) -> DetailSide {
+fn build_single_detail_side(
+    cell: Option<&Cell>,
+    fmt: Option<&SasFormat>,
+    mark_all_changed: bool,
+) -> DetailSide {
     match cell {
         None => DetailSide {
             type_label: "不存在",
+            meta_hint: None,
             is_text: false,
             segments: None,
         },
@@ -583,6 +711,7 @@ fn build_single_detail_side(cell: Option<&Cell>, mark_all_changed: bool) -> Deta
             };
             DetailSide {
                 type_label,
+                meta_hint: fmt.map(SasFormat::spec),
                 is_text: false,
                 segments: Some(vec![DetailSegment::MissingTag {
                     label,
@@ -591,10 +720,11 @@ fn build_single_detail_side(cell: Option<&Cell>, mark_all_changed: bool) -> Deta
             }
         }
         Some(other) => {
-            let (raw, type_label, is_text) = detail_text(other);
+            let (raw, type_label, meta_hint, is_text) = detail_text(other, fmt);
             let chars: Vec<_> = raw.chars().map(|ch| (ch, mark_all_changed)).collect();
             DetailSide {
                 type_label,
+                meta_hint,
                 is_text,
                 segments: Some(build_detail_segments(&chars)),
             }
@@ -606,47 +736,72 @@ fn build_detail_sides(
     left: Option<&Cell>,
     right: Option<&Cell>,
     diff: CellDiff,
+    left_fmt: Option<&SasFormat>,
+    right_fmt: Option<&SasFormat>,
 ) -> (DetailSide, DetailSide) {
     if diff == CellDiff::Changed && let (Some(l), Some(r)) = (left, right) {
         if matches!(l, Cell::Missing(_)) || matches!(r, Cell::Missing(_)) {
             return (
-                build_single_detail_side(Some(l), true),
-                build_single_detail_side(Some(r), true),
+                build_single_detail_side(Some(l), left_fmt, true),
+                build_single_detail_side(Some(r), right_fmt, true),
             );
         }
-        let (left_raw, left_type, left_is_text) = detail_text(l);
-        let (right_raw, right_type, right_is_text) = detail_text(r);
+        let (mut left_raw, left_type, left_meta, left_is_text) = detail_text(l, left_fmt);
+        let (mut right_raw, right_type, right_meta, right_is_text) = detail_text(r, right_fmt);
+        if let (Cell::Number(a), Cell::Number(b)) = (l, r) && left_raw == right_raw {
+            left_raw = Cow::Owned(format!("{left_raw} ({a})"));
+            right_raw = Cow::Owned(format!("{right_raw} ({b})"));
+        }
         let (left_chars, right_chars) = diff_chars(&left_raw, &right_raw);
         return (
             DetailSide {
                 type_label: left_type,
+                meta_hint: left_meta,
                 is_text: left_is_text,
                 segments: Some(build_detail_segments(&left_chars)),
             },
             DetailSide {
                 type_label: right_type,
+                meta_hint: right_meta,
                 is_text: right_is_text,
                 segments: Some(build_detail_segments(&right_chars)),
             },
         );
     }
     (
-        build_single_detail_side(left, false),
-        build_single_detail_side(right, false),
+        build_single_detail_side(left, left_fmt, false),
+        build_single_detail_side(right, right_fmt, false),
     )
 }
 
-fn detail_text(cell: &Cell) -> (Cow<'_, str>, &'static str, bool) {
+fn detail_text<'a>(
+    cell: &'a Cell,
+    fmt: Option<&SasFormat>,
+) -> (Cow<'a, str>, &'static str, Option<String>, bool) {
     match cell {
-        Cell::Text(s) => (Cow::Borrowed(s), "文本", true),
-        Cell::Number(v) => (Cow::Owned(v.to_string()), "数值", false),
-        Cell::Bytes(_) => (Cow::Owned(cell.display()), "原始字节", false),
-        Cell::Missing(_) => (Cow::Owned(cell.display()), "缺失值", false),
+        Cell::Text(s) => (Cow::Borrowed(s), "文本", None, true),
+        Cell::Number(v) => match fmt.and_then(|f| f.format_number(*v).map(|formatted| (f, formatted))) {
+            Some((f, formatted)) => (
+                Cow::Owned(formatted),
+                "数值",
+                Some(format!("{} · 原始 {}", f.spec(), v)),
+                false,
+            ),
+            None => (
+                Cow::Owned(v.to_string()),
+                "数值",
+                fmt.map(SasFormat::spec),
+                false,
+            ),
+        },
+        Cell::Bytes(_) => (Cow::Owned(cell.display()), "原始字节", None, false),
+        Cell::Missing(_) => (Cow::Owned(cell.display()), "缺失值", fmt.map(SasFormat::spec), false),
     }
 }
 
 struct DetailSide {
     type_label: &'static str,
+    meta_hint: Option<String>,
     is_text: bool,
     segments: Option<Vec<DetailSegment>>,
 }
@@ -791,11 +946,19 @@ impl Grid {
     }
 
     fn cell_text(&self, row: usize, column: usize) -> (String, bool) {
-        let (left, right) = self.data.cells(row, column);
-        if left == right {
-            (left.map(Cell::display).unwrap_or_default(), false)
+        let diff = self.data.cell_diff(row, column);
+        let (left, right) = self.data.formatted_pair(row, column);
+        if diff == CellDiff::Same {
+            (left.unwrap_or_default(), false)
         } else {
-            (format!("{} → {}", display_cell(left), display_cell(right)), true)
+            (
+                format!(
+                    "{} → {}",
+                    left.unwrap_or_else(|| "[不存在]".into()),
+                    right.unwrap_or_else(|| "[不存在]".into()),
+                ),
+                true,
+            )
         }
     }
 
@@ -892,6 +1055,11 @@ impl Grid {
 
     fn clear_all_filters(&mut self) {
         self.filters.clear();
+        self.rebuild_view();
+    }
+
+    fn set_tolerance(&mut self, tolerance: f64) {
+        self.data.set_tolerance(tolerance);
         self.rebuild_view();
     }
 
@@ -1146,7 +1314,7 @@ impl TableDelegate for Grid {
             };
         }
 
-        let (left, right) = self.data.cells(row, col - 1);
+        let (left, right) = self.data.formatted_pair(row, col - 1);
         match self.data.cell_diff(row, col - 1) {
             CellDiff::Same => div()
                 .size_full()
@@ -1154,7 +1322,7 @@ impl TableDelegate for Grid {
                 .items_center()
                 .px(px(8.))
                 .overflow_hidden()
-                .child(div().w_full().truncate().child(left.map(Cell::display).unwrap_or_default()))
+                .child(div().w_full().truncate().child(left.unwrap_or_default()))
                 .into_any_element(),
             CellDiff::LeftOnly => div()
                 .size_full()
@@ -1165,7 +1333,7 @@ impl TableDelegate for Grid {
                 .overflow_hidden()
                 .bg(palette.removed_bg)
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.removed_bar).child("-"))
-                .child(div().flex_1().min_w_0().truncate().text_color(palette.removed_fg).child(left.map(Cell::display).unwrap_or_default()))
+                .child(div().flex_1().min_w_0().truncate().text_color(palette.removed_fg).child(left.unwrap_or_default()))
                 .into_any_element(),
             CellDiff::RightOnly => div()
                 .size_full()
@@ -1176,7 +1344,7 @@ impl TableDelegate for Grid {
                 .overflow_hidden()
                 .bg(palette.added_bg)
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.added_bar).child("+"))
-                .child(div().flex_1().min_w_0().truncate().text_color(palette.added_fg).child(right.map(Cell::display).unwrap_or_default()))
+                .child(div().flex_1().min_w_0().truncate().text_color(palette.added_fg).child(right.unwrap_or_default()))
                 .into_any_element(),
             CellDiff::Changed => div()
                 .size_full()
@@ -1196,7 +1364,7 @@ impl TableDelegate for Grid {
                         .bg(palette.removed_emphasis_bg)
                         .text_color(palette.removed_fg)
                         .truncate()
-                        .child(format!("- {}", left.map(Cell::display).unwrap_or_default())),
+                        .child(format!("- {}", left.unwrap_or_default())),
                 )
                 .child(
                     div()
@@ -1215,7 +1383,7 @@ impl TableDelegate for Grid {
                         .bg(palette.added_emphasis_bg)
                         .text_color(palette.added_fg)
                         .truncate()
-                        .child(format!("+ {}", right.map(Cell::display).unwrap_or_default())),
+                        .child(format!("+ {}", right.unwrap_or_default())),
                 )
                 .into_any_element(),
         }
@@ -1830,6 +1998,10 @@ struct App {
     selected_cell: Option<(usize, usize)>,
     filter_popup: Option<FilterPopup>,
     filter_sub: Option<Subscription>,
+    tolerance_input: Entity<InputState>,
+    _tolerance_sub: Subscription,
+    numeric_tolerance: f64,
+    tolerance_error: Option<&'static str>,
     choosing_folder: bool,
     comparing: bool,
     compare_gen: u64,
@@ -1855,6 +2027,17 @@ impl App {
                 this.start_compare(window, cx);
             },
         ));
+        let tolerance_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("精确 (如 0.000001)"));
+        let _tolerance_sub = cx.subscribe_in(
+            &tolerance_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.on_tolerance_input_changed(cx);
+                }
+            },
+        );
         let _watch_task = Self::spawn_watcher(window, cx);
         cx.spawn_in(window, async move |view, cx| {
             cx.background_executor().timer(Duration::from_millis(1200)).await;
@@ -1871,6 +2054,10 @@ impl App {
             selected_cell: None,
             filter_popup: None,
             filter_sub: None,
+            tolerance_input,
+            _tolerance_sub,
+            numeric_tolerance: 0.0,
+            tolerance_error: None,
             choosing_folder: false,
             comparing: false,
             compare_gen: 0,
@@ -1879,6 +2066,53 @@ impl App {
             status: "选择任意一侧 SAS 文件即可自动比较".into(),
             update: UpdateState::default(),
         }
+    }
+
+    fn on_tolerance_input_changed(&mut self, cx: &mut Context<Self>) {
+        let raw = self.tolerance_input.read(cx).value().to_string();
+        match parse_numeric_tolerance(&raw) {
+            Ok(tolerance) => {
+                let changed = self.numeric_tolerance.to_bits() != tolerance.to_bits();
+                self.tolerance_error = None;
+                self.numeric_tolerance = tolerance;
+                if changed {
+                    if self.filter_popup.is_some() {
+                        self.close_filter_popup(cx);
+                    }
+                    if let Some(grid) = self.grid.clone() {
+                        grid.update(cx, |table, cx| {
+                            table.delegate_mut().set_tolerance(tolerance);
+                            table.refresh(cx);
+                        });
+                        self.revalidate_selected_cell(cx);
+                    }
+                }
+            }
+            Err(message) => {
+                self.tolerance_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn reset_tolerance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tolerance_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.tolerance_error = None;
+        if self.numeric_tolerance != 0.0 {
+            self.numeric_tolerance = 0.0;
+            if self.filter_popup.is_some() {
+                self.close_filter_popup(cx);
+            }
+            if let Some(grid) = self.grid.clone() {
+                grid.update(cx, |table, cx| {
+                    table.delegate_mut().set_tolerance(0.0);
+                    table.refresh(cx);
+                });
+                self.revalidate_selected_cell(cx);
+            }
+        }
+        cx.notify();
     }
 
     fn check_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2324,6 +2558,7 @@ impl App {
         self.status = "正在读取并比较数据…".into();
         cx.notify();
 
+        let tolerance = self.numeric_tolerance;
         let background = cx.background_executor().clone();
         cx.spawn_in(window, async move |view, cx| {
             let mut attempt = 0;
@@ -2336,7 +2571,7 @@ impl App {
                         left_path.as_deref().and_then(file_stamp),
                         right_path.as_deref().and_then(file_stamp),
                     );
-                    let result = compare_files(left_path.as_deref(), right_path.as_deref());
+                    let result = compare_files(left_path.as_deref(), right_path.as_deref(), tolerance);
                     (stamps, result)
                 }).await;
                 if result.is_ok() || attempt >= 3 {
@@ -2351,7 +2586,10 @@ impl App {
                 this.comparing = false;
                 this.watched_stamps = stamps;
                 match result {
-                    Ok(data) => {
+                    Ok(mut data) => {
+                        if data.numeric_tolerance.to_bits() != this.numeric_tolerance.to_bits() {
+                            data.set_tolerance(this.numeric_tolerance);
+                        }
                         if same_paths && let Some(grid) = this.grid.clone() {
                             grid.update(cx, |table, cx| {
                                 table.delegate_mut().replace_data(data);
@@ -2558,6 +2796,21 @@ fn load_dataset(path: &Path) -> Result<Dataset, String> {
     let encoding = sas_encoding(source.metadata().encoding.as_deref());
     let mut data = Dataset {
         names: source.columns().iter().map(|column| column.name().to_owned()).collect(),
+        formats: source
+            .columns()
+            .iter()
+            .map(|column| {
+                if column.logical_type.is_numeric() {
+                    SasFormat::from_parts(
+                        column.format.as_deref(),
+                        column.format_width,
+                        column.format_digits,
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect(),
         columns: source.columns().iter().map(|_| Vec::new()).collect(),
         rows: 0,
     };
@@ -2582,7 +2835,11 @@ fn load_dataset(path: &Path) -> Result<Dataset, String> {
     Ok(data)
 }
 
-fn compare_files(left: Option<&Path>, right: Option<&Path>) -> Result<DiffData, String> {
+fn compare_files(
+    left: Option<&Path>,
+    right: Option<&Path>,
+    tolerance: f64,
+) -> Result<DiffData, String> {
     let left = match left {
         Some(path) => load_dataset(path).map_err(|error| format!("左侧：{error}"))?,
         None => Dataset::default(),
@@ -2591,7 +2848,7 @@ fn compare_files(left: Option<&Path>, right: Option<&Path>) -> Result<DiffData, 
         Some(path) => load_dataset(path).map_err(|error| format!("右侧：{error}"))?,
         None => Dataset::default(),
     };
-    Ok(DiffData::build(left, right))
+    Ok(DiffData::build_with_tolerance(left, right, tolerance))
 }
 
 impl Render for App {
@@ -2606,6 +2863,7 @@ impl Render for App {
         let clear_left = cx.listener(|this, _, window, cx| this.clear_side(0, window, cx));
         let clear_right = cx.listener(|this, _, window, cx| this.clear_side(1, window, cx));
         let clear_filters = cx.listener(|this, _, _, cx| this.clear_all_filters(cx));
+        let reset_tolerance = cx.listener(|this, _, window, cx| this.reset_tolerance(window, cx));
         let has_left = self.sides[0].selected(cx).is_some();
         let has_right = self.sides[1].selected(cx).is_some();
         let any_selected = has_left || has_right;
@@ -2637,11 +2895,19 @@ impl Render for App {
             let data = &grid.read(cx).delegate().data;
             let column = data.columns.get(col)?;
             let (left_cell, right_cell) = data.cells(row, col);
+            let (left_fmt, right_fmt) = data.column_formats(col);
             let diff = data.cell_diff(row, col);
-            let (left_side, right_side) = build_detail_sides(left_cell, right_cell, diff);
+            let num_delta = match (left_cell, right_cell) {
+                (Some(Cell::Number(a)), Some(Cell::Number(b))) if a != b && a.is_finite() && b.is_finite() => {
+                    Some((a - b).abs())
+                }
+                _ => None,
+            };
+            let (left_side, right_side) = build_detail_sides(left_cell, right_cell, diff, left_fmt, right_fmt);
             Some((
                 format!("第 {} 行 · {}", row + 1, column.name),
                 diff,
+                num_delta,
                 left_side,
                 right_side,
             ))
@@ -2707,11 +2973,70 @@ impl Render for App {
                     .child(div().flex().gap(px(12.))
                         .child(folder_card("左侧数据集", &self.sides[0], true, has_left, self.choosing_folder, colors.border, palette, browse_left, clear_left))
                         .child(folder_card("右侧数据集", &self.sides[1], false, has_right, self.choosing_folder, colors.border, palette, browse_right, clear_right)))
-                    .child(div().flex().items_center().justify_between().gap(px(12.))
-                        .child(div().flex_1().min_w_0().child(status_bar))
-                        .children(hint.map(|text| {
-                            div().flex_shrink_0().text_xs().text_color(colors.muted_foreground).child(text)
-                        })))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(div().flex_1().min_w_0().child(status_bar))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child("数值精度 <"),
+                                            )
+                                            .child(
+                                                Input::new(&self.tolerance_input)
+                                                    .aria_label("数值比较精度")
+                                                    .w(px(124.))
+                                                    .h(px(26.))
+                                                    .text_xs()
+                                                    .invalid(self.tolerance_error.is_some()),
+                                            )
+                                            .when(
+                                                self.numeric_tolerance > 0.0 || self.tolerance_error.is_some(),
+                                                |el| {
+                                                    el.child(
+                                                        Button::new("reset-tolerance")
+                                                            .variant(ButtonVariant::Ghost)
+                                                            .size(ButtonSize::Xs)
+                                                            .label("精确")
+                                                            .on_click(reset_tolerance),
+                                                    )
+                                                },
+                                            )
+                                            .when_some(self.tolerance_error, |el, err| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(colors.destructive)
+                                                        .child(err),
+                                                )
+                                            }),
+                                    )
+                                    .children(hint.map(|text| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .child(text)
+                                    })),
+                            ),
+                    )
                     .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(match &self.grid {
                         Some(grid) => DataTable::new(grid).accessibility_label("SAS 数据集差异表").into_any_element(),
                         None => div().size_full().flex().items_center().justify_center()
@@ -2720,21 +3045,36 @@ impl Render for App {
                                 "正在比较…"
                             } else { "选择任意一侧 SAS 文件后将自动比较" }).into_any_element(),
                     }))
-                    .children(detail.map(|(label, diff, left_side, right_side)| {
-                        let (badge_label, badge_bg, badge_fg) = match diff {
-                            CellDiff::Changed => ("值变更", palette.changed_bg, palette.changed_fg),
-                            CellDiff::LeftOnly => ("仅左", palette.removed_bg, palette.removed_fg),
-                            CellDiff::RightOnly => ("仅右", palette.added_bg, palette.added_fg),
-                            CellDiff::Same => ("一致", colors.muted, colors.muted_foreground),
+                    .children(detail.map(|(label, diff, num_delta, left_side, right_side)| {
+                        let within_tol = diff == CellDiff::Same && num_delta.is_some();
+                        let (badge_label, badge_bg, badge_fg) = if within_tol {
+                            ("精度内一致", colors.info.opacity(0.14), colors.info)
+                        } else {
+                            match diff {
+                                CellDiff::Changed => ("值变更", palette.changed_bg, palette.changed_fg),
+                                CellDiff::LeftOnly => ("仅左", palette.removed_bg, palette.removed_fg),
+                                CellDiff::RightOnly => ("仅右", palette.added_bg, palette.added_fg),
+                                CellDiff::Same => ("一致", colors.muted, colors.muted_foreground),
+                            }
                         };
                         let has_left = left_side.segments.is_some();
                         let has_right = right_side.segments.is_some();
                         let left_title = if diff != CellDiff::Same && has_left { "- 左侧值" } else { "左侧值" };
                         let right_title = if diff != CellDiff::Same && has_right { "+ 右侧值" } else { "右侧值" };
                         div().flex().flex_col().gap(px(4.)).flex_shrink_0()
-                            .child(div().flex().items_center().gap(px(8.))
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                                .child(diff_pill(badge_label, badge_bg, badge_fg)))
+                            .child(
+                                div().flex().items_center().gap(px(8.))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                                    .child(diff_pill(badge_label, badge_bg, badge_fg))
+                                    .when_some(num_delta, |el, delta| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors.muted_foreground)
+                                                .child(format!("Δ = {delta:.3e}")),
+                                        )
+                                    }),
+                            )
                             .child(div().flex().gap(px(12.))
                                 .child(value_detail("left-value-detail", left_title, left_side, true, diff, palette, &colors, mono_font.clone()))
                                 .child(value_detail("right-value-detail", right_title, right_side, false, diff, palette, &colors, mono_font.clone())))
@@ -3297,7 +3637,10 @@ fn value_detail(
         .gap(px(6.))
         .mb(px(4.))
         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(title_fg).child(label))
-        .child(div().text_xs().text_color(colors.muted_foreground).child(side.type_label));
+        .child(div().text_xs().text_color(colors.muted_foreground).child(side.type_label))
+        .when_some(side.meta_hint, |el, hint| {
+            el.child(div().text_xs().text_color(colors.muted_foreground).truncate().child(hint))
+        });
 
     let body = match side.segments {
         None => div()
@@ -3471,11 +3814,12 @@ mod tests {
 
     fn dataset<const N: usize>(columns: [(&str, Vec<Cell>); N]) -> Dataset {
         let rows = columns.first().map_or(0, |(_, cells)| cells.len());
-        let (names, columns) = columns.into_iter().map(|(name, cells)| {
+        let (names, columns): (Vec<_>, Vec<_>) = columns.into_iter().map(|(name, cells)| {
             assert_eq!(cells.len(), rows);
             (name.to_owned(), cells)
         }).unzip();
-        Dataset { names, columns, rows }
+        let formats = vec![None; names.len()];
+        Dataset { names, formats, columns, rows }
     }
 
     #[test]
@@ -3754,6 +4098,8 @@ mod tests {
             Some(&Cell::Missing(Some('A'))),
             Some(&Cell::Number(1.5)),
             CellDiff::Changed,
+            None,
+            None,
         );
         assert_eq!(left.type_label, "特殊缺失值");
         assert_eq!(
@@ -3776,6 +4122,8 @@ mod tests {
             Some(&Cell::Missing(None)),
             Some(&Cell::Missing(None)),
             CellDiff::Same,
+            None,
+            None,
         );
         assert_eq!(left.type_label, "缺失值");
         assert_eq!(right.type_label, "缺失值");
@@ -3936,5 +4284,131 @@ mod tests {
         assert_eq!(std::fs::read(&destination).unwrap(), b"MZ-new-binary");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_numeric_tolerance_handles_decimals_scientific_and_invalid() {
+        assert_eq!(parse_numeric_tolerance(""), Ok(0.0));
+        assert_eq!(parse_numeric_tolerance("   "), Ok(0.0));
+        assert_eq!(parse_numeric_tolerance("0"), Ok(0.0));
+        assert_eq!(parse_numeric_tolerance("0.000001"), Ok(0.000001));
+        assert_eq!(parse_numeric_tolerance(" 1e-6 "), Ok(1e-6));
+        assert!(parse_numeric_tolerance("-0.1").is_err());
+        assert!(parse_numeric_tolerance("NaN").is_err());
+        assert!(parse_numeric_tolerance("inf").is_err());
+        assert!(parse_numeric_tolerance("abc").is_err());
+    }
+
+    #[test]
+    fn numeric_tolerance_treats_small_differences_as_equal() {
+        let left = dataset([
+            ("X", vec![Cell::Number(1.0), Cell::Number(2.0), Cell::Missing(None), Cell::Text("1.0".into())]),
+            ("NOTE", vec![Cell::Text("a".into()), Cell::Text("b".into()), Cell::Text("c".into()), Cell::Text("d".into())]),
+        ]);
+        let right = dataset([
+            ("X", vec![Cell::Number(1.0 + 5e-7), Cell::Number(2.0 + 1e-5), Cell::Missing(Some('A')), Cell::Number(1.0)]),
+            ("NOTE", vec![Cell::Text("a".into()), Cell::Text("b".into()), Cell::Text("c".into()), Cell::Text("d".into())]),
+        ]);
+
+        let mut grid = test_grid(DiffData::build(left, right));
+        assert_eq!(grid.data.changed_cells, 4);
+        assert_eq!(grid.data.cell_diff(0, 0), CellDiff::Changed);
+        assert_eq!(grid.data.row_diff(0), RowDiff::Changed);
+        assert_eq!(grid.data.columns[0].changed_cells, 4);
+
+        grid.apply_filter(
+            FilterKey::RowStatus,
+            HashSet::from(["~ 变更行".to_owned()]),
+            2,
+            false,
+        );
+        assert_eq!(grid.visible_rows, vec![0, 1, 2, 3]);
+
+        // Tolerance 1e-6 hides the 5e-7 difference, keeps 1e-5, missing tag, and mixed types.
+        grid.set_tolerance(1e-6);
+        assert_eq!(grid.data.cell_diff(0, 0), CellDiff::Same);
+        assert_eq!(grid.data.row_diff(0), RowDiff::Same);
+        assert_eq!(grid.cell_text(0, 0), ("1".into(), false));
+        assert_eq!(grid.data.cell_diff(1, 0), CellDiff::Changed);
+        assert_eq!(grid.data.cell_diff(2, 0), CellDiff::Changed);
+        assert_eq!(grid.data.cell_diff(3, 0), CellDiff::Changed);
+        assert_eq!(grid.data.changed_cells, 3);
+        assert_eq!(grid.data.changed_rows, 3);
+        assert_eq!(grid.data.columns[0].changed_cells, 3);
+        assert_eq!(grid.visible_rows, vec![1, 2, 3]);
+
+        // Resetting tolerance back to exact (0.0) restores all 4 diffs.
+        grid.set_tolerance(0.0);
+        assert_eq!(grid.data.cell_diff(0, 0), CellDiff::Changed);
+        assert_eq!(grid.data.changed_cells, 4);
+        assert_eq!(grid.visible_rows, vec![0, 1, 2, 3]);
+
+        // Exact boundary |a - b| == tolerance is NOT considered equal (strict `<`).
+        let boundary = DiffData::build_with_tolerance(
+            dataset([("V", vec![Cell::Number(1.0)])]),
+            dataset([("V", vec![Cell::Number(2.0)])]),
+            1.0,
+        );
+        assert_eq!(boundary.cell_diff(0, 0), CellDiff::Changed);
+    }
+
+    #[test]
+    fn formats_numeric_sas_dates_times_and_disambiguates_rounded_diffs() {
+        let yymmdd10 = SasFormat::from_parts(Some("YYMMDD"), 10, 0);
+        let date9 = SasFormat::from_parts(Some("DATE"), 9, 0);
+        let time5 = SasFormat::from_parts(Some("TIME"), 5, 0);
+        let fixed51 = SasFormat::from_parts(None, 5, 1);
+
+        let left = Dataset {
+            names: vec!["ADT".into(), "ATM".into(), "AVAL".into()],
+            formats: vec![yymmdd10.clone(), time5.clone(), fixed51.clone()],
+            columns: vec![
+                vec![Cell::Number(23756.0), Cell::Number(23756.0)],
+                vec![Cell::Number(9.0 * 3600.0 + 30.0 * 60.0), Cell::Number(14.0 * 3600.0 + 5.0 * 60.0)],
+                vec![Cell::Number(1.01), Cell::Number(2.0)],
+            ],
+            rows: 2,
+        };
+        let right = Dataset {
+            names: vec!["ADT".into(), "ATM".into(), "AVAL".into()],
+            formats: vec![date9.clone(), time5.clone(), fixed51.clone()],
+            columns: vec![
+                vec![Cell::Number(23756.0), Cell::Number(23757.0)],
+                vec![Cell::Number(9.0 * 3600.0 + 30.0 * 60.0), Cell::Number(14.0 * 3600.0 + 15.0 * 60.0)],
+                vec![Cell::Number(1.02), Cell::Number(2.0)],
+            ],
+            rows: 2,
+        };
+
+        let grid = test_grid(DiffData::build(left, right));
+
+        // Same underlying date with different formats (YYMMDD10. vs DATE9.) is still Same.
+        assert_eq!(grid.data.cell_diff(0, 0), CellDiff::Same);
+        assert_eq!(grid.cell_text(0, 0), ("2025-01-15".into(), false));
+        assert_eq!(grid.data.filter_cell_value(0, 0), "2025-01-15");
+
+        // Changed dates show each side formatted with its own SAS format.
+        assert_eq!(grid.data.cell_diff(1, 0), CellDiff::Changed);
+        assert_eq!(grid.cell_text(1, 0), ("2025-01-15 → 16JAN2025".into(), true));
+
+        // TIME5. formatted values.
+        assert_eq!(grid.cell_text(0, 1), ("9:30".into(), false));
+        assert_eq!(grid.cell_text(1, 1), ("14:05 → 14:15".into(), true));
+
+        // 1.01 vs 1.02 both round to 1.0 under 5.1 -> disambiguated with raw values.
+        assert_eq!(grid.data.cell_diff(0, 2), CellDiff::Changed);
+        assert_eq!(grid.cell_text(0, 2), ("1.0 (1.01) → 1.0 (1.02)".into(), true));
+        assert_eq!(grid.cell_text(1, 2), ("2.0".into(), false));
+
+        // Detail panel shows formatted value plus format spec and raw value hint.
+        let (l_detail, r_detail) = build_detail_sides(
+            Some(&Cell::Number(23756.0)),
+            Some(&Cell::Number(23757.0)),
+            CellDiff::Changed,
+            yymmdd10.as_ref(),
+            date9.as_ref(),
+        );
+        assert_eq!(l_detail.meta_hint.as_deref(), Some("YYMMDD10. · 原始 23756"));
+        assert_eq!(r_detail.meta_hint.as_deref(), Some("DATE9. · 原始 23757"));
     }
 }
