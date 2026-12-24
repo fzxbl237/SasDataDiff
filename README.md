@@ -21,6 +21,7 @@
 - **编码处理**：按数据集元数据中的编码解码字符型变量（UTF-8、GBK/CP936、Big5/CP950、Shift_JIS 等），无法解码时回退为原始字节展示。
 - **自动刷新**：后台轮询当前文件与所在目录，本地文件被覆盖写入或目录中增删文件后自动刷新表格，无需手动重选。
 - **明暗主题**：界面颜色跟随应用主题（`UiTheme`）自适应。
+- **自动更新**：启动后自动检查 GitHub Releases，发现新版本时在标题栏与顶部横幅提示，可一键下载、替换并重启到新版本；也可随时点击标题栏「检查更新」手动触发。
 
 ## 构建与运行
 
@@ -62,12 +63,34 @@ cargo test
 | 列数不一致 | 多出的列以「列名（仅左/仅右）」形式追加在表格中 |
 | 完全一致 | 汇总栏显示「✓ 完全一致」 |
 
+## 自动更新
+
+程序启动约 1 秒后会在后台请求 GitHub Releases API：
+
+```
+GET https://api.github.com/repos/fzxbl237/SasDataDiff/releases/latest
+```
+
+- 将最新 Release 的 `tag_name`（如 `v0.2.0`）与当前程序版本（`Cargo.toml` 中的 `version`）比较，新版本更高时在标题栏显示「更新到 vX.Y.Z」并在内容区顶部弹出提示横幅。
+- 点击「立即更新」后，程序会从 Release 附件中选择 `windows` 的 `.zip`（其次任意 `.zip`，最后 `.exe`）下载到系统临时目录，校验大小并解压出可执行文件。
+- 安装采用「重命名旧程序 → 写入新程序 → 启动新程序 → 退出当前进程」的方式；旧程序会在下次启动时自动清理（`*.old`），失败时会自动回滚并显示错误。
+- 标题栏始终显示当前版本号；「检查更新」可手动触发，已是最新版本时会短暂提示。
+
+> **发布新版本**
+> 1. 修改 `Cargo.toml` 的 `version`（例如 `0.2.0`）。
+> 2. 执行 `cargo build --release`，将 `target/release/sas-data-diff.exe` 打包为 `sas-data-diff-0.2.0-windows-x64.zip`。
+> 3. 在 GitHub 创建 Release，Tag 使用 `v0.2.0`，上传该 zip 作为附件即可。
+
+> **关于私有仓库**：GitHub 的 Release API 对私有仓库需要认证。公开仓库可直接使用；私有仓库请在运行环境中设置 `SASDATADIFF_GITHUB_TOKEN`（具有 `repo` 权限的 Token），程序会在请求中自动携带 `Authorization: Bearer`。
+
 ## 技术栈
 
 - [gpui](https://gpui.rs) / `gpui-kit`：GPU 加速的桌面 UI 与表格组件
 - `gpuicn`：窗口、标题栏、按钮、下拉选择与主题组件
 - [`sas7bdat`](https://crates.io/crates/sas7bdat)：SAS7BDAT 文件解析（`TypedLossless` 解码模式，保留缺失值 payload）
 - `encoding_rs`：字符编码解码
+- `ureq` + `serde_json`：请求 GitHub Releases API 与解析版本信息
+- `zip`：解压发布包中的可执行文件
 
 ## 项目结构
 
@@ -88,3 +111,4 @@ cargo test
 - 仅高亮真正变化的单元格，并按 `f64` 全精度比较
 - 区分「不存在」与 SAS 缺失值（含特殊缺失 `.A` 等）
 - 字符级差异计算、不可见字符展示、编码解码等
+- 版本号比较（`v` 前缀、预发布版本）、Release JSON 解析与附件选择、更新包解压

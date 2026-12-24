@@ -4,9 +4,15 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Write as _,
+    fs::File,
+    io::{Read, Write as _},
     ops::{ControlFlow, Range},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -1285,6 +1291,535 @@ fn fix_table_selection_overlay(cx: &mut GpuiApp) {
     component.table_active_border = border;
 }
 
+const UPDATE_REPO: &str = "fzxbl237/SasDataDiff";
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Debug, PartialEq)]
+struct ReleaseAsset {
+    name: String,
+    url: String,
+    size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ReleaseInfo {
+    version: String,
+    html_url: String,
+    asset: Option<ReleaseAsset>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+struct UpdateState {
+    phase: UpdatePhase,
+    release: Option<ReleaseInfo>,
+    downloaded: u64,
+    total: u64,
+    dismissed: bool,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            release: None,
+            downloaded: 0,
+            total: 0,
+            dismissed: false,
+        }
+    }
+}
+
+impl UpdateState {
+    fn busy(&self) -> bool {
+        matches!(
+            self.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing
+        )
+    }
+
+    fn progress_percent(&self) -> u32 {
+        let total = self.total.max(1);
+        ((self.downloaded.min(total) * 100) / total) as u32
+    }
+}
+
+fn parse_version(tag: &str) -> (Vec<u64>, bool) {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    let (core, prerelease) = match trimmed.split_once('-') {
+        Some((core, pre)) => (core, !pre.is_empty()),
+        None => (trimmed, false),
+    };
+    let numbers = core
+        .split('.')
+        .map(|part| part.trim().parse::<u64>().unwrap_or(0))
+        .collect();
+    (numbers, prerelease)
+}
+
+fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let (left, left_pre) = parse_version(candidate);
+    let (right, right_pre) = parse_version(current);
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    !left_pre && right_pre
+}
+
+fn pick_release_asset(assets: &[serde_json::Value]) -> Option<ReleaseAsset> {
+    let parsed: Vec<ReleaseAsset> = assets
+        .iter()
+        .filter_map(|asset| {
+            let name = asset.get("name")?.as_str()?.to_owned();
+            let url = asset.get("browser_download_url")?.as_str()?.to_owned();
+            let size = asset.get("size").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            Some(ReleaseAsset { name, url, size })
+        })
+        .collect();
+    let lower = |asset: &ReleaseAsset| asset.name.to_ascii_lowercase();
+    parsed
+        .iter()
+        .find(|asset| {
+            let name = lower(asset);
+            name.ends_with(".zip") && name.contains("windows")
+        })
+        .or_else(|| parsed.iter().find(|asset| lower(asset).ends_with(".zip")))
+        .or_else(|| parsed.iter().find(|asset| lower(asset).ends_with(".exe")))
+        .cloned()
+}
+
+fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("解析更新信息失败：{error}"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "更新信息缺少版本号".to_owned())?;
+    let version = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+    if version.is_empty() {
+        return Err("更新信息中的版本号为空".into());
+    }
+    let html_url = value
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let asset = value
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|assets| pick_release_asset(assets));
+    Ok(ReleaseInfo {
+        version,
+        html_url,
+        asset,
+    })
+}
+
+fn github_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
+        .build()
+}
+
+fn github_get(agent: &ureq::Agent, url: &str) -> ureq::Request {
+    let mut request = agent
+        .get(url)
+        .set("User-Agent", concat!("SasDataDiff/", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/vnd.github+json");
+    if let Ok(token) = std::env::var("SASDATADIFF_GITHUB_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+    }
+    request
+}
+
+fn github_error_message(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(404, _) => {
+            "未找到 Release 发布（若仓库为私有，请设置环境变量 SASDATADIFF_GITHUB_TOKEN）".into()
+        }
+        ureq::Error::Status(403, _) => "GitHub API 访问受限或触发限流，请稍后重试".into(),
+        ureq::Error::Status(code, _) => format!("GitHub 返回错误状态 {code}"),
+        other => format!("网络请求失败：{other}"),
+    }
+}
+
+fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+    let url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
+    let response = github_get(&github_agent(), &url)
+        .timeout(Duration::from_secs(30))
+        .call()
+        .map_err(github_error_message)?;
+    let body = response
+        .into_string()
+        .map_err(|error| format!("读取更新信息失败：{error}"))?;
+    parse_release_json(&body)
+}
+
+fn update_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("sas-data-diff-update")
+}
+
+fn download_asset(asset: &ReleaseAsset, progress: &AtomicU64) -> Result<PathBuf, String> {
+    let dir = update_temp_dir();
+    std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建临时目录：{error}"))?;
+    let file_name = Path::new(&asset.name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("update.bin");
+    let destination = dir.join(file_name);
+    let response = github_get(&github_agent(), &asset.url)
+        .call()
+        .map_err(github_error_message)?;
+    let expected = response
+        .header("Content-Length")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|length| *length > 0)
+        .unwrap_or(asset.size);
+    let mut reader = response.into_reader();
+    let mut file = File::create(&destination).map_err(|error| format!("无法创建下载文件：{error}"))?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("下载更新失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|error| format!("写入下载文件失败：{error}"))?;
+        downloaded += read as u64;
+        progress.store(downloaded, Ordering::Relaxed);
+    }
+    file.flush().map_err(|error| format!("保存下载文件失败：{error}"))?;
+    if expected > 0 && downloaded != expected {
+        let _ = std::fs::remove_file(&destination);
+        return Err(format!("下载文件不完整（{downloaded} / {expected} 字节）"));
+    }
+    Ok(destination)
+}
+
+fn staged_executable_path() -> PathBuf {
+    update_temp_dir().join(if cfg!(windows) { "sas-data-diff.exe" } else { "sas-data-diff" })
+}
+
+fn stage_executable(downloaded: &Path, expected_name: &str) -> Result<PathBuf, String> {
+    let extension = downloaded
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let staged = staged_executable_path();
+    let _ = std::fs::remove_file(&staged);
+    if extension == "zip" {
+        extract_executable_from_zip(downloaded, expected_name, &staged)?;
+    } else {
+        std::fs::copy(downloaded, &staged).map_err(|error| format!("准备更新文件失败：{error}"))?;
+    }
+    Ok(staged)
+}
+
+fn extract_executable_from_zip(
+    archive_path: &Path,
+    expected_name: &str,
+    destination: &Path,
+) -> Result<(), String> {
+    let file = File::open(archive_path).map_err(|error| format!("无法打开更新包：{error}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| format!("无法解析更新包：{error}"))?;
+    let mut exact: Option<usize> = None;
+    let mut fallback: Option<usize> = None;
+    for index in 0..archive.len() {
+        let Ok(entry) = archive.by_index(index) else { continue };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_owned();
+        let Some(file_name) = Path::new(&name).file_name().and_then(|part| part.to_str()) else {
+            continue;
+        };
+        if file_name.eq_ignore_ascii_case(expected_name) {
+            exact = Some(index);
+            break;
+        }
+        if fallback.is_none() && file_name.to_ascii_lowercase().ends_with(".exe") {
+            fallback = Some(index);
+        }
+    }
+    let index = exact
+        .or(fallback)
+        .ok_or_else(|| "更新包中未找到可执行文件".to_owned())?;
+    let mut entry = archive
+        .by_index(index)
+        .map_err(|error| format!("无法读取更新包内容：{error}"))?;
+    let mut output = File::create(destination).map_err(|error| format!("无法写入新版本程序：{error}"))?;
+    std::io::copy(&mut entry, &mut output).map_err(|error| format!("解压新版本程序失败：{error}"))?;
+    Ok(())
+}
+
+fn old_binary_path(current: &Path) -> PathBuf {
+    let mut path = current.as_os_str().to_os_string();
+    path.push(".old");
+    PathBuf::from(path)
+}
+
+fn cleanup_old_binary() {
+    if let Ok(current) = std::env::current_exe() {
+        let _ = std::fs::remove_file(old_binary_path(&current));
+    }
+}
+
+fn install_update(staged: &Path) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
+    let old = old_binary_path(&current);
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&current, &old).map_err(|error| format!("无法备份当前程序：{error}"))?;
+    if let Err(error) = std::fs::copy(staged, &current) {
+        let _ = std::fs::rename(&old, &current);
+        return Err(format!("写入新版本程序失败：{error}"));
+    }
+    match std::process::Command::new(&current).spawn() {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&current);
+            let _ = std::fs::rename(&old, &current);
+            Err(format!("启动新版本失败：{error}"))
+        }
+    }
+}
+
+fn open_in_browser(url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn update_title_button(
+    state: &UpdateState,
+    colors: &gpuicn::UiColors,
+    check: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+    install: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+    retry: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+) -> AnyElement {
+    match &state.phase {
+        UpdatePhase::Available => {
+            let version = state.release.as_ref().map(|release| release.version.clone()).unwrap_or_default();
+            Button::new("update-title-install")
+                .size(ButtonSize::Xs)
+                .variant(ButtonVariant::Default)
+                .aria_label("安装新版本")
+                .label(format!("更新到 v{version}"))
+                .on_click(install)
+                .into_any_element()
+        }
+        UpdatePhase::Downloading => {
+            let percent = state.progress_percent();
+            Button::new("update-title-downloading")
+                .size(ButtonSize::Xs)
+                .variant(ButtonVariant::Outline)
+                .disabled(true)
+                .aria_label("正在下载更新")
+                .label(format!("下载中 {percent}%"))
+                .into_any_element()
+        }
+        UpdatePhase::Installing => Button::new("update-title-installing")
+            .size(ButtonSize::Xs)
+            .variant(ButtonVariant::Outline)
+            .disabled(true)
+            .aria_label("正在安装更新")
+            .label("正在安装…")
+            .into_any_element(),
+        UpdatePhase::Checking => Button::new("update-title-checking")
+            .size(ButtonSize::Xs)
+            .variant(ButtonVariant::Ghost)
+            .disabled(true)
+            .aria_label("正在检查更新")
+            .label("检查更新中…")
+            .into_any_element(),
+        UpdatePhase::UpToDate => div()
+            .flex_shrink_0()
+            .mr(px(4.))
+            .text_xs()
+            .text_color(colors.muted_foreground)
+            .child("已是最新版本")
+            .into_any_element(),
+        UpdatePhase::Failed(_) => Button::new("update-title-retry")
+            .size(ButtonSize::Xs)
+            .variant(ButtonVariant::Outline)
+            .aria_label("重试更新")
+            .label("重试更新")
+            .on_click(retry)
+            .into_any_element(),
+        UpdatePhase::Idle => Button::new("update-title-check")
+            .size(ButtonSize::Xs)
+            .variant(ButtonVariant::Ghost)
+            .aria_label("检查更新")
+            .label("检查更新")
+            .on_click(check)
+            .into_any_element(),
+    }
+}
+
+fn update_banner(
+    state: &UpdateState,
+    colors: &gpuicn::UiColors,
+    install: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+    retry: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+    dismiss: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+    open_page: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+) -> Option<AnyElement> {
+    let visible = match &state.phase {
+        UpdatePhase::Available => !state.dismissed,
+        UpdatePhase::Downloading | UpdatePhase::Installing | UpdatePhase::Failed(_) => true,
+        UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate => false,
+    };
+    if !visible {
+        return None;
+    }
+    let version = state
+        .release
+        .as_ref()
+        .map(|release| release.version.clone())
+        .unwrap_or_default();
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.muted)
+        .text_sm();
+    let content = match &state.phase {
+        UpdatePhase::Available => row
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("发现新版本 v{version}（当前 v{CURRENT_VERSION}）")),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("update-banner-install")
+                    .size(ButtonSize::Xs)
+                    .variant(ButtonVariant::Default)
+                    .aria_label("立即更新")
+                    .label("立即更新")
+                    .on_click(install),
+            )
+            .child(
+                Button::new("update-banner-dismiss")
+                    .size(ButtonSize::Xs)
+                    .variant(ButtonVariant::Ghost)
+                    .aria_label("忽略此更新")
+                    .label("忽略")
+                    .on_click(dismiss),
+            ),
+        UpdatePhase::Downloading => {
+            let percent = state.progress_percent();
+            let bar_width = 200.0 * percent as f32 / 100.0;
+            row.child(div().flex_shrink_0().child(format!("正在下载更新 v{version}…")))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(200.))
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .bg(colors.border)
+                        .child(div().h(px(4.)).rounded(px(2.)).bg(colors.primary).w(px(bar_width))),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(format!(
+                            "{percent}% · {} / {}",
+                            format_bytes(state.downloaded),
+                            format_bytes(state.total)
+                        )),
+                )
+        }
+        UpdatePhase::Installing => {
+            row.child(div().font_weight(FontWeight::MEDIUM).child("下载完成，正在重启并应用更新…"))
+        }
+        UpdatePhase::Failed(error) => {
+            let has_release = state.release.is_some();
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(colors.destructive)
+                    .child(format!("更新失败：{error}")),
+            )
+            .child(
+                Button::new("update-banner-retry")
+                    .size(ButtonSize::Xs)
+                    .variant(ButtonVariant::Outline)
+                    .aria_label("重试更新")
+                    .label("重试")
+                    .on_click(retry),
+            )
+            .when(has_release, |element| {
+                element.child(
+                    Button::new("update-banner-release")
+                        .size(ButtonSize::Xs)
+                        .variant(ButtonVariant::Ghost)
+                        .aria_label("打开发布页面")
+                        .label("打开发布页")
+                        .on_click(open_page),
+                )
+            })
+            .child(
+                Button::new("update-banner-close")
+                    .size(ButtonSize::Xs)
+                    .variant(ButtonVariant::Ghost)
+                    .aria_label("关闭更新提示")
+                    .label("关闭")
+                    .on_click(dismiss),
+            )
+        }
+        _ => return None,
+    };
+    Some(content.into_any_element())
+}
+
 struct App {
     sides: [FileSide; 2],
     _file_events: [Subscription; 2],
@@ -1301,6 +1836,7 @@ struct App {
     compared_paths: (Option<PathBuf>, Option<PathBuf>),
     watched_stamps: (Option<FileStamp>, Option<FileStamp>),
     status: String,
+    update: UpdateState,
 }
 
 impl App {
@@ -1320,6 +1856,11 @@ impl App {
             },
         ));
         let _watch_task = Self::spawn_watcher(window, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor().timer(Duration::from_millis(1200)).await;
+            let _ = view.update_in(cx, |this, window, cx| this.check_update(window, cx));
+        })
+        .detach();
         Self {
             sides,
             _file_events: file_events,
@@ -1336,7 +1877,163 @@ impl App {
             compared_paths: (None, None),
             watched_stamps: (None, None),
             status: "选择任意一侧 SAS 文件即可自动比较".into(),
+            update: UpdateState::default(),
         }
+    }
+
+    fn check_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update.busy() {
+            return;
+        }
+        self.update.phase = UpdatePhase::Checking;
+        self.update.dismissed = false;
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let background = cx.background_executor().clone();
+            let result = background.spawn(async { fetch_latest_release() }).await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(release) => {
+                        if is_newer_version(&release.version, CURRENT_VERSION) {
+                            this.update.phase = UpdatePhase::Available;
+                            this.update.release = Some(release);
+                            this.update.dismissed = false;
+                        } else {
+                            this.update.phase = UpdatePhase::UpToDate;
+                            this.update.release = None;
+                            cx.spawn_in(window, async move |view, cx| {
+                                cx.background_executor().timer(Duration::from_secs(4)).await;
+                                let _ = view.update_in(cx, |this, _window, cx| {
+                                    if matches!(this.update.phase, UpdatePhase::UpToDate) {
+                                        this.update.phase = UpdatePhase::Idle;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    Err(error) => {
+                        this.update.phase = UpdatePhase::Failed(error);
+                        this.update.release = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update.busy() {
+            return;
+        }
+        let Some(release) = self.update.release.clone() else {
+            self.check_update(window, cx);
+            return;
+        };
+        let Some(asset) = release.asset.clone() else {
+            open_in_browser(&release.html_url);
+            return;
+        };
+        self.update.phase = UpdatePhase::Downloading;
+        self.update.downloaded = 0;
+        self.update.total = asset.size;
+        self.update.dismissed = false;
+        cx.notify();
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let progress_for_poll = progress.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let downloaded = progress_for_poll.load(Ordering::Relaxed);
+                let keep_going = view
+                    .update_in(cx, |this, _window, cx| {
+                        if matches!(this.update.phase, UpdatePhase::Downloading) {
+                            this.update.downloaded = downloaded;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |view, cx| {
+            let background = cx.background_executor().clone();
+            let asset_for_task = asset.clone();
+            let staged = background
+                .spawn(async move {
+                    let downloaded = download_asset(&asset_for_task, &progress)?;
+                    let expected_name = std::env::current_exe()
+                        .ok()
+                        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| "sas-data-diff.exe".to_owned());
+                    stage_executable(&downloaded, &expected_name)
+                })
+                .await;
+            let staged = match staged {
+                Ok(staged) => staged,
+                Err(error) => {
+                    let _ = view.update_in(cx, |this, _window, cx| {
+                        this.update.phase = UpdatePhase::Failed(error);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            if view
+                .update_in(cx, |this, _window, cx| {
+                    this.update.phase = UpdatePhase::Installing;
+                    this.update.downloaded = this.update.total;
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            let install_result = background.spawn(async move { install_update(&staged) }).await;
+            match install_result {
+                Ok(()) => {
+                    let _ = view.update_in(cx, |_this, _window, cx| {
+                        cx.quit();
+                    });
+                }
+                Err(error) => {
+                    let _ = view.update_in(cx, |this, _window, cx| {
+                        this.update.phase = UpdatePhase::Failed(error);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn retry_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update.release.is_some() {
+            if matches!(self.update.phase, UpdatePhase::Failed(_)) {
+                self.update.phase = UpdatePhase::Available;
+            }
+            self.start_update(window, cx);
+        } else {
+            self.check_update(window, cx);
+        }
+    }
+
+    fn dismiss_update(&mut self, cx: &mut Context<Self>) {
+        self.update.dismissed = true;
+        if matches!(self.update.phase, UpdatePhase::Failed(_)) {
+            self.update.phase = UpdatePhase::Idle;
+        }
+        cx.notify();
     }
 
     fn clear_grid(&mut self) {
@@ -1953,6 +2650,27 @@ impl Render for App {
             Some(popup) => Some(render_filter_popup(popup, window.viewport_size(), &theme, cx)),
             None => None,
         };
+        let update_button = update_title_button(
+            &self.update,
+            &colors,
+            cx.listener(|this, _, window, cx| this.check_update(window, cx)),
+            cx.listener(|this, _, window, cx| this.start_update(window, cx)),
+            cx.listener(|this, _, window, cx| this.retry_update(window, cx)),
+        );
+        let release_url = self
+            .update
+            .release
+            .as_ref()
+            .map(|release| release.html_url.clone())
+            .unwrap_or_default();
+        let update_banner = update_banner(
+            &self.update,
+            &colors,
+            cx.listener(|this, _, window, cx| this.start_update(window, cx)),
+            cx.listener(|this, _, window, cx| this.retry_update(window, cx)),
+            cx.listener(|this, _, _, cx| this.dismiss_update(cx)),
+            move |_: &ClickEvent, _: &mut Window, _: &mut GpuiApp| open_in_browser(&release_url),
+        );
         div().relative().size_full().flex().flex_col()
             .bg(colors.background).text_color(colors.foreground)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -1971,11 +2689,21 @@ impl Render for App {
                             .rounded(px(5.)),
                     )
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("SAS 数据集对比"))
+                    .child(div().text_xs().text_color(colors.muted_foreground).child(format!("v{CURRENT_VERSION}")))
                     .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .mr(px(6.))
+                            .when(cfg!(target_os = "windows"), |el| el.occlude())
+                            .child(update_button),
+                    )
                     .child(theme_switcher(appearance)),
             )
             .child(
                 div().flex_1().min_h_0().flex().flex_col().gap(px(12.)).p(px(16.))
+                    .children(update_banner)
                     .child(div().flex().gap(px(12.))
                         .child(folder_card("左侧数据集", &self.sides[0], true, has_left, self.choosing_folder, colors.border, palette, browse_left, clear_left))
                         .child(folder_card("右侧数据集", &self.sides[1], false, has_right, self.choosing_folder, colors.border, palette, browse_right, clear_right)))
@@ -2730,6 +3458,7 @@ fn app_logo() -> std::sync::Arc<gpui_kit::Image> {
 }
 
 fn main() {
+    cleanup_old_binary();
     run(AppConfig::new("SAS 数据集对比").window_options(WindowOptions {
         window_min_size: Some(size(px(660.), px(500.))),
         ..title_bar_window_options()
@@ -3145,5 +3874,67 @@ mod tests {
         grid.clear_all_filters();
         assert_eq!(grid.visible_rows, vec![0, 1]);
         assert_eq!(grid.active_filter_count(), 0);
+    }
+
+    #[test]
+    fn version_comparison_handles_prefix_and_prerelease() {
+        assert!(is_newer_version("v0.2.0", "0.1.0"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(is_newer_version("v0.1.0.1", "0.1.0"));
+        assert!(is_newer_version("0.1.0", "0.1.0-rc1"));
+        assert!(!is_newer_version("v0.1.0", "0.1.0"));
+        assert!(!is_newer_version("0.1.0-rc1", "0.1.0"));
+        assert!(!is_newer_version("v0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn release_json_prefers_windows_zip_asset() {
+        let json = r#"{
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/fzxbl237/SasDataDiff/releases/tag/v0.2.0",
+            "assets": [
+                {"name": "source.tar.gz", "browser_download_url": "https://example.com/source.tar.gz", "size": 10},
+                {"name": "sas-data-diff-0.2.0-windows-x64.zip", "browser_download_url": "https://example.com/win.zip", "size": 100},
+                {"name": "sas-data-diff-0.2.0-linux-x64.tar.gz", "browser_download_url": "https://example.com/linux.tar.gz", "size": 50}
+            ]
+        }"#;
+        let release = parse_release_json(json).unwrap();
+        assert_eq!(release.version, "0.2.0");
+        let asset = release.asset.unwrap();
+        assert_eq!(asset.name, "sas-data-diff-0.2.0-windows-x64.zip");
+        assert_eq!(asset.url, "https://example.com/win.zip");
+        assert_eq!(asset.size, 100);
+
+        let exe_only = r#"{
+            "tag_name": "v0.3.0",
+            "assets": [{"name": "sas-data-diff.exe", "browser_download_url": "https://example.com/app.exe"}]
+        }"#;
+        let release = parse_release_json(exe_only).unwrap();
+        assert_eq!(release.asset.unwrap().name, "sas-data-diff.exe");
+
+        assert!(parse_release_json("{}").is_err());
+        assert!(parse_release_json("not json").is_err());
+    }
+
+    #[test]
+    fn extracts_executable_from_update_zip() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("sas-data-diff-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("update.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("README.md", options).unwrap();
+        writer.write_all(b"readme").unwrap();
+        writer.start_file("sas-data-diff-0.2.0-windows-x64/sas-data-diff.exe", options).unwrap();
+        writer.write_all(b"MZ-new-binary").unwrap();
+        writer.finish().unwrap();
+
+        let destination = dir.join("staged.exe");
+        extract_executable_from_zip(&archive, "sas-data-diff.exe", &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"MZ-new-binary");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
