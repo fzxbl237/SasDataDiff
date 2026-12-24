@@ -1,29 +1,34 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     ops::{ControlFlow, Range},
     path::{Path, PathBuf},
+    rc::Rc,
     time::{Duration, SystemTime},
 };
 
 use gpuicn::{
     app::{AppConfig, run},
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonSize, ButtonVariant},
+    input::{Input, InputEvent, InputState},
+    scroll_area::scroll_area_scrollbar_for,
     select::{Select, SelectEvent, SelectItem, SelectState},
-    theme::{ThemeMode, UiTheme},
+    theme::{Appearance, ThemeMode, UiTheme},
     title_bar::{TitleBar, title_bar_window_options},
 };
 use gpui_kit::{
-    App as GpuiApp, AppContext as _, Background, ClickEvent, Context, Div, Entity, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription,
-    Task, Window, WindowOptions,
+    AnyElement, App as GpuiApp, AppContext as _, Background, ClickEvent, Context, Div, Entity,
+    FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, Point, Render, Rgba, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task, Window,
+    WindowOptions,
+    base::{POPUP_PRIORITY, ScrollbarMode},
     component::{
         Theme,
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
     },
-    div, prelude::FluentBuilder as _, px, rgb, size,
+    deferred, div, point, prelude::FluentBuilder as _, px, rgb, size, svg,
 };
 use sas7bdat::{ColumnBuffer, Dataset as SasDataset, DecodeMode, LogicalType};
 
@@ -104,6 +109,7 @@ struct DiffData {
     left: Dataset,
     right: Dataset,
     columns: Vec<AlignedColumn>,
+    col_index_by_upper: HashMap<String, usize>,
     row_diffs: Vec<RowDiff>,
     diff_count: usize,
     changed_cells: usize,
@@ -216,10 +222,17 @@ impl DiffData {
             }
         }).collect();
 
+        let col_index_by_upper: HashMap<String, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| (column.name.to_ascii_uppercase(), index))
+            .collect();
+
         Self {
             left,
             right,
             columns,
+            col_index_by_upper,
             row_diffs,
             diff_count,
             changed_cells,
@@ -238,6 +251,35 @@ impl DiffData {
 
     fn row_diff(&self, row: usize) -> RowDiff {
         self.row_diffs.get(row).copied().unwrap_or(RowDiff::Same)
+    }
+
+    fn row_status_label(&self, row: usize) -> &'static str {
+        match self.row_diff(row) {
+            RowDiff::Changed => "~ 变更行",
+            RowDiff::LeftOnly => "- 仅左行",
+            RowDiff::RightOnly => "+ 仅右行",
+            RowDiff::Same => "无差异行",
+        }
+    }
+
+    fn filter_cell_value(&self, row: usize, column: usize) -> String {
+        match self.cells(row, column) {
+            (Some(l), Some(r)) if l == r => l.display(),
+            (Some(l), Some(r)) => format!("{} → {}", l.display(), r.display()),
+            (Some(l), None) => l.display(),
+            (None, Some(r)) => r.display(),
+            (None, None) => String::new(),
+        }
+    }
+
+    fn filter_value_for_key(&self, row: usize, key: &FilterKey) -> Option<String> {
+        match key {
+            FilterKey::RowStatus => Some(self.row_status_label(row).to_owned()),
+            FilterKey::Column(upper) => self
+                .col_index_by_upper
+                .get(upper)
+                .map(|&idx| self.filter_cell_value(row, idx)),
+        }
     }
 
     fn cells(&self, row: usize, column: usize) -> (Option<&Cell>, Option<&Cell>) {
@@ -366,11 +408,11 @@ fn is_invisible_tag_char(ch: char) -> bool {
 fn invisible_hex(ch: char) -> String {
     let code = ch as u32;
     if code <= 0xFF {
-        format!("0x{code:02X}")
+        format!("{code:02X}X")
     } else if code <= 0xFFFF {
-        format!("0x{code:04X}")
+        format!("{code:04X}X")
     } else {
-        format!("0x{code:X}")
+        format!("{code:X}X")
     }
 }
 
@@ -471,6 +513,10 @@ enum DetailSegment {
         hex: String,
         changed: bool,
     },
+    MissingTag {
+        label: String,
+        changed: bool,
+    },
 }
 
 fn build_detail_segments(chars: &[(char, bool)]) -> Vec<DetailSegment> {
@@ -514,6 +560,74 @@ fn build_detail_segments(chars: &[(char, bool)]) -> Vec<DetailSegment> {
     segments
 }
 
+fn build_single_detail_side(cell: Option<&Cell>, mark_all_changed: bool) -> DetailSide {
+    match cell {
+        None => DetailSide {
+            type_label: "不存在",
+            is_text: false,
+            segments: None,
+        },
+        Some(Cell::Missing(tag)) => {
+            let type_label = if tag.is_some() { "特殊缺失值" } else { "缺失值" };
+            let label = match tag {
+                Some(t) => format!(".{t}"),
+                None => ".".into(),
+            };
+            DetailSide {
+                type_label,
+                is_text: false,
+                segments: Some(vec![DetailSegment::MissingTag {
+                    label,
+                    changed: mark_all_changed,
+                }]),
+            }
+        }
+        Some(other) => {
+            let (raw, type_label, is_text) = detail_text(other);
+            let chars: Vec<_> = raw.chars().map(|ch| (ch, mark_all_changed)).collect();
+            DetailSide {
+                type_label,
+                is_text,
+                segments: Some(build_detail_segments(&chars)),
+            }
+        }
+    }
+}
+
+fn build_detail_sides(
+    left: Option<&Cell>,
+    right: Option<&Cell>,
+    diff: CellDiff,
+) -> (DetailSide, DetailSide) {
+    if diff == CellDiff::Changed && let (Some(l), Some(r)) = (left, right) {
+        if matches!(l, Cell::Missing(_)) || matches!(r, Cell::Missing(_)) {
+            return (
+                build_single_detail_side(Some(l), true),
+                build_single_detail_side(Some(r), true),
+            );
+        }
+        let (left_raw, left_type, left_is_text) = detail_text(l);
+        let (right_raw, right_type, right_is_text) = detail_text(r);
+        let (left_chars, right_chars) = diff_chars(&left_raw, &right_raw);
+        return (
+            DetailSide {
+                type_label: left_type,
+                is_text: left_is_text,
+                segments: Some(build_detail_segments(&left_chars)),
+            },
+            DetailSide {
+                type_label: right_type,
+                is_text: right_is_text,
+                segments: Some(build_detail_segments(&right_chars)),
+            },
+        );
+    }
+    (
+        build_single_detail_side(left, false),
+        build_single_detail_side(right, false),
+    )
+}
+
 fn detail_text(cell: &Cell) -> (Cow<'_, str>, &'static str, bool) {
     match cell {
         Cell::Text(s) => (Cow::Borrowed(s), "文本", true),
@@ -529,44 +643,330 @@ struct DetailSide {
     segments: Option<Vec<DetailSegment>>,
 }
 
-struct Grid(DiffData);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FilterKey {
+    RowStatus,
+    Column(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FilterMatchMode {
+    #[default]
+    Contains,
+    StartsWith,
+    EndsWith,
+    NotContains,
+    NotStartsWith,
+    NotEndsWith,
+}
+
+impl FilterMatchMode {
+    const ALL: [FilterMatchMode; 6] = [
+        FilterMatchMode::Contains,
+        FilterMatchMode::StartsWith,
+        FilterMatchMode::EndsWith,
+        FilterMatchMode::NotContains,
+        FilterMatchMode::NotStartsWith,
+        FilterMatchMode::NotEndsWith,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            FilterMatchMode::Contains => "包含",
+            FilterMatchMode::StartsWith => "开头是",
+            FilterMatchMode::EndsWith => "结尾是",
+            FilterMatchMode::NotContains => "不包含",
+            FilterMatchMode::NotStartsWith => "开头不是",
+            FilterMatchMode::NotEndsWith => "结尾不是",
+        }
+    }
+
+    fn matches(self, value: &str, needle: &str) -> bool {
+        let value = value.to_lowercase();
+        let needle = needle.to_lowercase();
+        match self {
+            FilterMatchMode::Contains => value.contains(&needle),
+            FilterMatchMode::StartsWith => value.starts_with(&needle),
+            FilterMatchMode::EndsWith => value.ends_with(&needle),
+            FilterMatchMode::NotContains => !value.contains(&needle),
+            FilterMatchMode::NotStartsWith => !value.starts_with(&needle),
+            FilterMatchMode::NotEndsWith => !value.ends_with(&needle),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FilterState {
+    /// Lowercased selected values. Empty means no filter.
+    values: HashSet<String>,
+}
+
+impl FilterState {
+    fn active(&self) -> bool {
+        !self.values.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilterOption {
+    value: String,
+    key: String,
+    count: usize,
+}
+
+const MAX_FILTER_LIST_RENDERED: usize = 200;
+
+struct FilterPopup {
+    key: FilterKey,
+    title: String,
+    anchor: Point<Pixels>,
+    options: Vec<FilterOption>,
+    checked: HashSet<String>,
+    search: String,
+    match_mode: FilterMatchMode,
+    search_input: Entity<InputState>,
+    scroll_handle: ScrollHandle,
+}
+
+impl FilterPopup {
+    fn visible_options(&self) -> Vec<&FilterOption> {
+        let needle = self.search.trim();
+        self.options
+            .iter()
+            .filter(|opt| needle.is_empty() || self.match_mode.matches(&opt.value, needle))
+            .collect()
+    }
+
+    fn sort_options(&mut self, ascending: bool) {
+        self.options.sort_by(|a, b| a.key.cmp(&b.key));
+        if !ascending {
+            self.options.reverse();
+        }
+    }
+
+    fn all_visible_checked(&self) -> Option<bool> {
+        let visible = self.visible_options();
+        if visible.is_empty() {
+            return Some(false);
+        }
+        let checked = visible.iter().filter(|opt| self.checked.contains(&opt.key)).count();
+        if checked == visible.len() {
+            Some(true)
+        } else if checked == 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+type FilterOpenHandler = Rc<dyn Fn(FilterKey, Point<Pixels>, &mut Window, &mut GpuiApp)>;
+
+struct Grid {
+    data: DiffData,
+    visible_rows: Vec<usize>,
+    filters: HashMap<FilterKey, FilterState>,
+    open_filter_key: Option<FilterKey>,
+    on_open_filter: FilterOpenHandler,
+}
 
 impl Grid {
+    fn new(data: DiffData, on_open_filter: FilterOpenHandler) -> Self {
+        let visible_rows = (0..data.rows()).collect();
+        Self {
+            data,
+            visible_rows,
+            filters: HashMap::new(),
+            open_filter_key: None,
+            on_open_filter,
+        }
+    }
+
     fn cell_text(&self, row: usize, column: usize) -> (String, bool) {
-        let (left, right) = self.0.cells(row, column);
+        let (left, right) = self.data.cells(row, column);
         if left == right {
             (left.map(Cell::display).unwrap_or_default(), false)
         } else {
             (format!("{} → {}", display_cell(left), display_cell(right)), true)
         }
     }
+
+    fn source_row(&self, view_row: usize) -> Option<usize> {
+        self.visible_rows.get(view_row).copied()
+    }
+
+    fn row_passes(&self, source_row: usize, skip: Option<&FilterKey>) -> bool {
+        for (key, filter) in &self.filters {
+            if skip == Some(key) || !filter.active() {
+                continue;
+            }
+            let Some(value) = self.data.filter_value_for_key(source_row, key) else {
+                continue;
+            };
+            if !filter.values.contains(&value.to_lowercase()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn rebuild_view(&mut self) {
+        self.visible_rows = (0..self.data.rows())
+            .filter(|&row| self.row_passes(row, None))
+            .collect();
+    }
+
+    fn filter_options(&self, key: &FilterKey) -> Vec<FilterOption> {
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        let mut options: Vec<FilterOption> = Vec::new();
+        for row in 0..self.data.rows() {
+            if !self.row_passes(row, Some(key)) {
+                continue;
+            }
+            let Some(value) = self.data.filter_value_for_key(row, key) else {
+                continue;
+            };
+            let norm = value.to_lowercase();
+            if let Some(&idx) = by_key.get(&norm) {
+                options[idx].count += 1;
+            } else {
+                by_key.insert(norm.clone(), options.len());
+                options.push(FilterOption {
+                    value,
+                    key: norm,
+                    count: 1,
+                });
+            }
+        }
+        match key {
+            FilterKey::RowStatus => {
+                options.sort_by_key(|opt| match opt.value.as_str() {
+                    "~ 变更行" => 0u8,
+                    "- 仅左行" => 1u8,
+                    "+ 仅右行" => 2u8,
+                    _ => 3u8,
+                });
+            }
+            FilterKey::Column(_) => {
+                options.sort_by(|a, b| a.key.cmp(&b.key));
+            }
+        }
+        options
+    }
+
+    fn is_filtered(&self, key: &FilterKey) -> bool {
+        self.filters.get(key).is_some_and(FilterState::active)
+    }
+
+    fn active_filter_count(&self) -> usize {
+        self.filters.values().filter(|f| f.active()).count()
+    }
+
+    fn apply_filter(
+        &mut self,
+        key: FilterKey,
+        selected: HashSet<String>,
+        total_options: usize,
+        had_search: bool,
+    ) {
+        if selected.is_empty() || (!had_search && selected.len() == total_options) {
+            self.filters.remove(&key);
+        } else {
+            self.filters.insert(key, FilterState { values: selected });
+        }
+        self.rebuild_view();
+    }
+
+    fn clear_filter(&mut self, key: &FilterKey) {
+        self.filters.remove(key);
+        self.rebuild_view();
+    }
+
+    fn clear_all_filters(&mut self) {
+        self.filters.clear();
+        self.rebuild_view();
+    }
+
+    fn replace_data(&mut self, data: DiffData) {
+        self.data = data;
+        self.filters.retain(|key, _| match key {
+            FilterKey::RowStatus => true,
+            FilterKey::Column(upper) => self.data.col_index_by_upper.contains_key(upper),
+        });
+        self.rebuild_view();
+    }
+}
+
+fn filter_trigger_button(
+    col_ix: usize,
+    key: FilterKey,
+    filtered: bool,
+    open: bool,
+    colors: &gpuicn::UiColors,
+    on_open: FilterOpenHandler,
+) -> impl IntoElement {
+    let icon_color = if filtered || open {
+        colors.info
+    } else {
+        colors.muted_foreground.opacity(0.75)
+    };
+    let hover_bg = if filtered {
+        colors.info.opacity(0.24)
+    } else {
+        colors.accent
+    };
+    let mut btn = div()
+        .id(("col-filter-btn", col_ix))
+        .flex_shrink_0()
+        .w(px(20.))
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_open(key.clone(), event.position(), window, cx);
+        })
+        .child(svg().path("icons/lucide/funnel.svg").size(px(12.)).text_color(icon_color));
+    if filtered {
+        btn = btn.bg(colors.info.opacity(0.16));
+    } else if open {
+        btn = btn.bg(colors.accent);
+    }
+    btn
 }
 
 impl TableDelegate for Grid {
     fn columns_count(&self, _: &GpuiApp) -> usize {
-        self.0.columns.len() + 1
+        self.data.columns.len() + 1
     }
 
     fn rows_count(&self, _: &GpuiApp) -> usize {
-        self.0.rows()
+        self.visible_rows.len()
     }
 
     fn column(&self, col: usize, _: &GpuiApp) -> Column {
         if col == 0 {
             return Column::new("row-number", "行号")
-                .width(px(84.))
+                .width(px(92.))
                 .p_0()
                 .fixed_left()
                 .selectable(false);
         }
-        let column = &self.0.columns[col - 1];
+        let column = &self.data.columns[col - 1];
         let label = match (column.left, column.right) {
             (None, Some(_)) => format!("{}（仅右）", column.name),
             (Some(_), None) => format!("{}（仅左）", column.name),
             _ => column.name.clone(),
         };
         Column::new(format!("sas-column-{col}"), label)
-            .width(px(210.))
+            .width(px(220.))
             .resizable(true)
             .p_0()
     }
@@ -576,7 +976,7 @@ impl TableDelegate for Grid {
             return None;
         }
         let palette = DiffPalette::from_theme(UiTheme::read(cx));
-        match self.0.columns[col - 1].diff {
+        match self.data.columns[col - 1].diff {
             ColumnDiff::LeftOnly => Some(palette.removed_bg.into()),
             ColumnDiff::RightOnly => Some(palette.added_bg.into()),
             ColumnDiff::Changed => Some(palette.changed_bg.into()),
@@ -590,22 +990,38 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let theme = UiTheme::read(cx);
+        let colors = &theme.colors;
+        let palette = DiffPalette::from_theme(theme);
+        let on_open = self.on_open_filter.clone();
+
         if col == 0 {
+            let key = FilterKey::RowStatus;
+            let filtered = self.is_filtered(&key);
+            let open = self.open_filter_key.as_ref() == Some(&key);
             return div()
                 .size_full()
                 .flex()
                 .items_center()
-                .px(px(8.))
-                .child("行号")
+                .justify_between()
+                .gap(px(4.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .child(div().truncate().child("行号"))
+                .child(filter_trigger_button(col, key, filtered, open, colors, on_open))
                 .into_any_element();
         }
-        let palette = DiffPalette::from_theme(UiTheme::read(cx));
-        let column = &self.0.columns[col - 1];
+
+        let column = &self.data.columns[col - 1];
+        let key = FilterKey::Column(column.name.to_ascii_uppercase());
+        let filtered = self.is_filtered(&key);
+        let open = self.open_filter_key.as_ref() == Some(&key);
+        let filter_btn = filter_trigger_button(col, key, filtered, open, colors, on_open);
         let row = div()
             .size_full()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(5.))
             .pl(px(8.))
             .pr(px(4.))
             .min_w_0();
@@ -614,32 +1030,39 @@ impl TableDelegate for Grid {
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.removed_bar).child("-"))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.removed_fg).child(column.name.clone()))
                 .child(diff_pill("仅左", palette.removed_emphasis_bg, palette.removed_fg))
+                .child(filter_btn)
                 .into_any_element(),
             ColumnDiff::RightOnly => row
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.added_bar).child("+"))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.added_fg).child(column.name.clone()))
                 .child(diff_pill("仅右", palette.added_emphasis_bg, palette.added_fg))
+                .child(filter_btn)
                 .into_any_element(),
             ColumnDiff::Changed => row
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.changed_bar).child("~"))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.changed_fg).child(column.name.clone()))
                 .child(diff_pill(column.changed_cells.to_string(), palette.changed_row_bg, palette.changed_fg))
+                .child(filter_btn)
                 .into_any_element(),
             ColumnDiff::Same => row
                 .child(div().flex_1().min_w_0().truncate().child(column.name.clone()))
+                .child(filter_btn)
                 .into_any_element(),
         }
     }
 
     fn render_tr(
         &mut self,
-        row: usize,
+        view_row: usize,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let palette = DiffPalette::from_theme(UiTheme::read(cx));
-        let tr = div().id(("row", row));
-        match self.0.row_diff(row) {
+        let tr = div().id(("row", view_row));
+        let Some(row) = self.source_row(view_row) else {
+            return tr;
+        };
+        match self.data.row_diff(row) {
             RowDiff::LeftOnly => tr.bg(palette.removed_row_bg),
             RowDiff::RightOnly => tr.bg(palette.added_row_bg),
             RowDiff::Changed => tr.bg(palette.changed_row_bg),
@@ -649,18 +1072,21 @@ impl TableDelegate for Grid {
 
     fn render_td(
         &mut self,
-        row: usize,
+        view_row: usize,
         col: usize,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let Some(row) = self.source_row(view_row) else {
+            return div().into_any_element();
+        };
         let theme = UiTheme::read(cx);
         let colors = &theme.colors;
         let palette = DiffPalette::from_theme(theme);
 
         if col == 0 {
             let line_no = (row + 1).to_string();
-            return match self.0.row_diff(row) {
+            return match self.data.row_diff(row) {
                 RowDiff::LeftOnly => div()
                     .size_full()
                     .flex()
@@ -712,8 +1138,8 @@ impl TableDelegate for Grid {
             };
         }
 
-        let (left, right) = self.0.cells(row, col - 1);
-        match self.0.cell_diff(row, col - 1) {
+        let (left, right) = self.data.cells(row, col - 1);
+        match self.data.cell_diff(row, col - 1) {
             CellDiff::Same => div()
                 .size_full()
                 .flex()
@@ -787,13 +1213,19 @@ impl TableDelegate for Grid {
         }
     }
 
-    fn cell_label(&self, row: usize, col: usize, _: &GpuiApp) -> Option<SharedString> {
+    fn cell_label(&self, view_row: usize, col: usize, _: &GpuiApp) -> Option<SharedString> {
+        let row = self.source_row(view_row)?;
         Some(if col == 0 { (row + 1).to_string() } else { self.cell_text(row, col - 1).0 }.into())
     }
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let message = if self.data.rows() > 0 && self.active_filter_count() > 0 {
+            "当前筛选条件无匹配数据行"
+        } else {
+            "两个数据集均无数据行"
+        };
         div().size_full().flex().items_center().justify_center()
-            .text_color(UiTheme::read(cx).colors.muted_foreground).child("两个数据集均无数据行")
+            .text_color(UiTheme::read(cx).colors.muted_foreground).child(message)
     }
 }
 
@@ -859,6 +1291,8 @@ struct App {
     grid: Option<Entity<TableState<Grid>>>,
     grid_events: Option<Subscription>,
     selected_cell: Option<(usize, usize)>,
+    filter_popup: Option<FilterPopup>,
+    filter_sub: Option<Subscription>,
     choosing_folder: bool,
     comparing: bool,
     compare_gen: u64,
@@ -892,6 +1326,8 @@ impl App {
             grid: None,
             grid_events: None,
             selected_cell: None,
+            filter_popup: None,
+            filter_sub: None,
             choosing_folder: false,
             comparing: false,
             compare_gen: 0,
@@ -905,6 +1341,197 @@ impl App {
         self.grid_events = None;
         self.grid = None;
         self.selected_cell = None;
+        self.filter_popup = None;
+        self.filter_sub = None;
+    }
+
+    fn toggle_filter_popup(
+        &mut self,
+        key: FilterKey,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.filter_popup.as_ref().is_some_and(|p| p.key == key) {
+            self.close_filter_popup(cx);
+            return;
+        }
+        let Some(grid) = self.grid.clone() else { return };
+        let (title, options, checked) = {
+            let delegate = grid.read(cx).delegate();
+            let title = match &key {
+                FilterKey::RowStatus => "行号 / 行状态".to_owned(),
+                FilterKey::Column(upper) => delegate
+                    .data
+                    .col_index_by_upper
+                    .get(upper)
+                    .map(|&idx| delegate.data.columns[idx].name.clone())
+                    .unwrap_or_else(|| upper.clone()),
+            };
+            let options = delegate.filter_options(&key);
+            let checked = match delegate.filters.get(&key).filter(|f| f.active()) {
+                Some(filter) => options
+                    .iter()
+                    .filter(|opt| filter.values.contains(&opt.key))
+                    .map(|opt| opt.key.clone())
+                    .collect(),
+                None => options.iter().map(|opt| opt.key.clone()).collect(),
+            };
+            (title, options, checked)
+        };
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入筛选内容…"));
+        let sub = cx.subscribe_in(&search_input, window, |this, entity, event, _, cx| {
+            match event {
+                InputEvent::Change => {
+                    if let Some(popup) = &mut this.filter_popup {
+                        popup.search = entity.read(cx).value().to_string();
+                        popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.apply_filter_popup(cx);
+                }
+                _ => {}
+            }
+        });
+        let key_for_grid = key.clone();
+        self.filter_popup = Some(FilterPopup {
+            key,
+            title,
+            anchor,
+            options,
+            checked,
+            search: String::new(),
+            match_mode: FilterMatchMode::Contains,
+            search_input: search_input.clone(),
+            scroll_handle: ScrollHandle::new(),
+        });
+        self.filter_sub = Some(sub);
+        grid.update(cx, |table, cx| {
+            table.delegate_mut().open_filter_key = Some(key_for_grid);
+            cx.notify();
+        });
+        search_input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_filter_popup(&mut self, cx: &mut Context<Self>) {
+        self.filter_popup = None;
+        self.filter_sub = None;
+        if let Some(grid) = &self.grid {
+            grid.update(cx, |table, cx| {
+                table.delegate_mut().open_filter_key = None;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn apply_filter_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(mut popup) = self.filter_popup.take() else { return };
+        self.filter_sub = None;
+        popup.search = popup.search_input.read(cx).value().to_string();
+        let had_search = !popup.search.trim().is_empty();
+        let selected: HashSet<String> = popup
+            .visible_options()
+            .into_iter()
+            .filter(|opt| popup.checked.contains(&opt.key))
+            .map(|opt| opt.key.clone())
+            .collect();
+        let total = popup.options.len();
+        let key = popup.key;
+        if let Some(grid) = &self.grid {
+            grid.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.open_filter_key = None;
+                delegate.apply_filter(key, selected, total, had_search);
+                table.refresh(cx);
+            });
+            self.revalidate_selected_cell(cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_filter_popup(&mut self, cx: &mut Context<Self>) {
+        let Some(popup) = self.filter_popup.take() else { return };
+        self.filter_sub = None;
+        if let Some(grid) = &self.grid {
+            grid.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.open_filter_key = None;
+                delegate.clear_filter(&popup.key);
+                table.refresh(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn clear_all_filters(&mut self, cx: &mut Context<Self>) {
+        self.filter_popup = None;
+        self.filter_sub = None;
+        if let Some(grid) = &self.grid {
+            grid.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.open_filter_key = None;
+                delegate.clear_all_filters();
+                table.refresh(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_filter_value(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(popup) = &mut self.filter_popup && !popup.checked.remove(key) {
+            popup.checked.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn toggle_filter_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(popup) = &mut self.filter_popup {
+            let visible_keys: Vec<String> = popup
+                .visible_options()
+                .into_iter()
+                .map(|opt| opt.key.clone())
+                .collect();
+            let all = popup.all_visible_checked() == Some(true);
+            for key in visible_keys {
+                if all {
+                    popup.checked.remove(&key);
+                } else {
+                    popup.checked.insert(key);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn sort_filter_options(&mut self, ascending: bool, cx: &mut Context<Self>) {
+        if let Some(popup) = &mut self.filter_popup {
+            popup.sort_options(ascending);
+            popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    fn set_filter_mode(&mut self, mode: FilterMatchMode, cx: &mut Context<Self>) {
+        if let Some(popup) = &mut self.filter_popup {
+            popup.match_mode = mode;
+            popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    fn revalidate_selected_cell(&mut self, cx: &GpuiApp) {
+        let Some((row, col)) = self.selected_cell else { return };
+        let keep = self.grid.as_ref().is_some_and(|grid| {
+            let delegate = grid.read(cx).delegate();
+            col < delegate.data.columns.len() && delegate.visible_rows.binary_search(&row).is_ok()
+        });
+        if !keep {
+            self.selected_cell = None;
+        }
     }
 
     fn clear_side(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1026,30 +1653,50 @@ impl App {
                 this.watched_stamps = stamps;
                 match result {
                     Ok(data) => {
-                        let rows = data.rows();
-                        let cols = data.columns.len();
-                        if same_paths && let Some(grid) = &this.grid {
+                        if same_paths && let Some(grid) = this.grid.clone() {
                             grid.update(cx, |table, cx| {
-                                table.delegate_mut().0 = data;
+                                table.delegate_mut().replace_data(data);
                                 table.refresh(cx);
                             });
-                            if let Some((row, col)) = this.selected_cell && (row >= rows || col >= cols) {
-                                this.selected_cell = None;
+                            this.revalidate_selected_cell(cx);
+                            let close_popup = this.filter_popup.as_ref().is_some_and(|popup| {
+                                match &popup.key {
+                                    FilterKey::RowStatus => false,
+                                    FilterKey::Column(upper) => {
+                                        !grid.read(cx).delegate().data.col_index_by_upper.contains_key(upper)
+                                    }
+                                }
+                            });
+                            if close_popup {
+                                this.close_filter_popup(cx);
                             }
                         } else {
+                            let app_handle = cx.entity().downgrade();
+                            let on_open_filter: FilterOpenHandler = Rc::new(move |key, pos, window, cx| {
+                                let _ = app_handle.update(cx, |this, cx| {
+                                    this.toggle_filter_popup(key, pos, window, cx);
+                                });
+                            });
                             let grid = cx.new(|cx| {
-                                TableState::new(Grid(data), window, cx)
+                                TableState::new(Grid::new(data, on_open_filter), window, cx)
                                     .cell_selectable(true)
                                     .row_header(false)
                                     .row_selectable(false)
                             });
-                            this.grid_events = Some(cx.subscribe_in(&grid, window, |this, _, event, _, cx| {
-                                if let TableEvent::SelectCell(row, col) = *event && col > 0 {
-                                    this.selected_cell = Some((row, col - 1));
+                            let grid_for_select = grid.clone();
+                            this.grid_events = Some(cx.subscribe_in(&grid, window, move |this, _, event, _, cx| {
+                                if let TableEvent::SelectCell(view_row, col) = *event && col > 0 {
+                                    this.selected_cell = grid_for_select
+                                        .read(cx)
+                                        .delegate()
+                                        .source_row(view_row)
+                                        .map(|row| (row, col - 1));
                                     cx.notify();
                                 }
                             }));
                             this.selected_cell = None;
+                            this.filter_popup = None;
+                            this.filter_sub = None;
                             this.grid = Some(grid);
                         }
                     }
@@ -1249,21 +1896,35 @@ fn compare_files(left: Option<&Path>, right: Option<&Path>) -> Result<DiffData, 
 }
 
 impl Render for App {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = UiTheme::read(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = UiTheme::read(cx).clone();
+        let appearance = UiTheme::appearance(cx);
         let colors = theme.colors.clone();
         let mono_font = theme.fonts.mono.clone();
-        let palette = DiffPalette::from_theme(theme);
+        let palette = DiffPalette::from_theme(&theme);
         let browse_left = cx.listener(|this, _, window, cx| this.choose_folder(0, window, cx));
         let browse_right = cx.listener(|this, _, window, cx| this.choose_folder(1, window, cx));
         let clear_left = cx.listener(|this, _, window, cx| this.clear_side(0, window, cx));
         let clear_right = cx.listener(|this, _, window, cx| this.clear_side(1, window, cx));
+        let clear_filters = cx.listener(|this, _, _, cx| this.clear_all_filters(cx));
         let has_left = self.sides[0].selected(cx).is_some();
         let has_right = self.sides[1].selected(cx).is_some();
         let any_selected = has_left || has_right;
         let compared_sides = (self.compared_paths.0.is_some(), self.compared_paths.1.is_some());
         let status_bar = match &self.grid {
-            Some(grid) => diff_summary_bar(&grid.read(cx).delegate().0, compared_sides, palette, colors.muted_foreground).into_any_element(),
+            Some(grid) => {
+                let delegate = grid.read(cx).delegate();
+                let filter_info = (delegate.active_filter_count(), delegate.visible_rows.len());
+                diff_summary_bar(
+                    &delegate.data,
+                    compared_sides,
+                    filter_info,
+                    palette,
+                    &colors,
+                    clear_filters,
+                )
+                .into_any_element()
+            }
             None => div().text_color(colors.muted_foreground).child(self.status.clone()).into_any_element(),
         };
         let hint = if self.comparing {
@@ -1274,91 +1935,11 @@ impl Render for App {
             None
         };
         let detail = self.grid.as_ref().zip(self.selected_cell).and_then(|(grid, (row, col))| {
-            let data = &grid.read(cx).delegate().0;
+            let data = &grid.read(cx).delegate().data;
             let column = data.columns.get(col)?;
             let (left_cell, right_cell) = data.cells(row, col);
             let diff = data.cell_diff(row, col);
-            let (left_side, right_side) = match (left_cell, right_cell) {
-                (Some(left), Some(right)) if diff == CellDiff::Changed => {
-                    let (left_raw, left_type, left_is_text) = detail_text(left);
-                    let (right_raw, right_type, right_is_text) = detail_text(right);
-                    let (left_chars, right_chars) = diff_chars(&left_raw, &right_raw);
-                    (
-                        DetailSide {
-                            type_label: left_type,
-                            is_text: left_is_text,
-                            segments: Some(build_detail_segments(&left_chars)),
-                        },
-                        DetailSide {
-                            type_label: right_type,
-                            is_text: right_is_text,
-                            segments: Some(build_detail_segments(&right_chars)),
-                        },
-                    )
-                }
-                (Some(left), Some(right)) => {
-                    let (left_raw, left_type, left_is_text) = detail_text(left);
-                    let (right_raw, right_type, right_is_text) = detail_text(right);
-                    let left_chars: Vec<_> = left_raw.chars().map(|ch| (ch, false)).collect();
-                    let right_chars: Vec<_> = right_raw.chars().map(|ch| (ch, false)).collect();
-                    (
-                        DetailSide {
-                            type_label: left_type,
-                            is_text: left_is_text,
-                            segments: Some(build_detail_segments(&left_chars)),
-                        },
-                        DetailSide {
-                            type_label: right_type,
-                            is_text: right_is_text,
-                            segments: Some(build_detail_segments(&right_chars)),
-                        },
-                    )
-                }
-                (Some(left), None) => {
-                    let (left_raw, left_type, left_is_text) = detail_text(left);
-                    let left_chars: Vec<_> = left_raw.chars().map(|ch| (ch, false)).collect();
-                    (
-                        DetailSide {
-                            type_label: left_type,
-                            is_text: left_is_text,
-                            segments: Some(build_detail_segments(&left_chars)),
-                        },
-                        DetailSide {
-                            type_label: "不存在",
-                            is_text: false,
-                            segments: None,
-                        },
-                    )
-                }
-                (None, Some(right)) => {
-                    let (right_raw, right_type, right_is_text) = detail_text(right);
-                    let right_chars: Vec<_> = right_raw.chars().map(|ch| (ch, false)).collect();
-                    (
-                        DetailSide {
-                            type_label: "不存在",
-                            is_text: false,
-                            segments: None,
-                        },
-                        DetailSide {
-                            type_label: right_type,
-                            is_text: right_is_text,
-                            segments: Some(build_detail_segments(&right_chars)),
-                        },
-                    )
-                }
-                (None, None) => (
-                    DetailSide {
-                        type_label: "不存在",
-                        is_text: false,
-                        segments: None,
-                    },
-                    DetailSide {
-                        type_label: "不存在",
-                        is_text: false,
-                        segments: None,
-                    },
-                ),
-            };
+            let (left_side, right_side) = build_detail_sides(left_cell, right_cell, diff);
             Some((
                 format!("第 {} 行 · {}", row + 1, column.name),
                 diff,
@@ -1366,12 +1947,30 @@ impl Render for App {
                 right_side,
             ))
         });
-        div().size_full().flex().flex_col()
+        let filter_overlay = match self.filter_popup.as_ref() {
+            Some(popup) => Some(render_filter_popup(popup, window.viewport_size(), &theme, cx)),
+            None => None,
+        };
+        div().relative().size_full().flex().flex_col()
             .bg(colors.background).text_color(colors.foreground)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.filter_popup.is_some() {
+                    this.close_filter_popup(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 TitleBar::new()
                     .page(true)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("SAS 数据集对比")),
+                    .child(
+                        gpui_kit::img(app_logo())
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(5.)),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("SAS 数据集对比"))
+                    .child(div().flex_1())
+                    .child(theme_switcher(appearance)),
             )
             .child(
                 div().flex_1().min_h_0().flex().flex_col().gap(px(12.)).p(px(16.))
@@ -1412,15 +2011,358 @@ impl Render for App {
                     }))
                     .child(legend_bar(palette, colors.muted_foreground)),
             )
+            .when_some(filter_overlay, |root, overlay| root.child(overlay))
     }
+}
+
+fn checkbox_box(checked: bool, indeterminate: bool, theme: &UiTheme) -> Div {
+    let active = checked || indeterminate;
+    div()
+        .flex_none()
+        .w(px(14.))
+        .h(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(if active { theme.colors.primary } else { theme.colors.input })
+        .bg(if active { theme.colors.primary } else { theme.colors.background })
+        .when(checked, |d| {
+            d.child(svg().path("icons/lucide/check.svg").size(px(10.)).text_color(theme.colors.primary_foreground))
+        })
+        .when(!checked && indeterminate, |d| {
+            d.child(svg().path("icons/lucide/minus.svg").size(px(10.)).text_color(theme.colors.primary_foreground))
+        })
+}
+
+fn render_filter_popup(
+    popup: &FilterPopup,
+    viewport: gpui_kit::Size<Pixels>,
+    theme: &UiTheme,
+    cx: &mut Context<App>,
+) -> impl IntoElement + use<> {
+    let colors = &theme.colors;
+    let popup_w = 296.0_f32;
+    let estimated_h = 380.0_f32;
+    let vw = f32::from(viewport.width);
+    let vh = f32::from(viewport.height);
+    let left = (f32::from(popup.anchor.x) - popup_w + 18.0)
+        .min((vw - popup_w - 8.0).max(8.0))
+        .max(8.0);
+    let top = (f32::from(popup.anchor.y) + 12.0)
+        .min((vh - estimated_h - 8.0).max(40.0))
+        .max(40.0);
+
+    let tri = popup.all_visible_checked();
+    let visible = popup.visible_options();
+    let visible_total = visible.len();
+    let visible_checked = visible.iter().filter(|opt| popup.checked.contains(&opt.key)).count();
+    let hover_bg = colors.accent;
+
+    let mut modes = div().flex().flex_wrap().gap(px(4.)).px(px(10.));
+    for (i, mode) in FilterMatchMode::ALL.iter().enumerate() {
+        let active = popup.match_mode == *mode;
+        let mode_val = *mode;
+        modes = modes.child(
+            div()
+                .id(("filter-mode", i))
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(theme.radius.sm)
+                .border_1()
+                .border_color(if active { colors.info } else { colors.border })
+                .bg(if active { colors.info.opacity(0.14) } else { colors.background })
+                .text_color(if active { colors.info } else { colors.foreground })
+                .text_xs()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.set_filter_mode(mode_val, cx)))
+                .child(mode.label()),
+        );
+    }
+
+    let mut list_items: Vec<AnyElement> = Vec::new();
+    let list_h = if visible.is_empty() {
+        list_items.push(
+            div()
+                .flex_shrink_0()
+                .px(px(10.))
+                .py(px(8.))
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child("没有匹配的值")
+                .into_any_element(),
+        );
+        36.0
+    } else {
+        for (i, opt) in visible.iter().take(MAX_FILTER_LIST_RENDERED).enumerate() {
+            let checked = popup.checked.contains(&opt.key);
+            let display = if opt.value.is_empty() {
+                "(空白)".to_owned()
+            } else {
+                opt.value.clone()
+            };
+            let toggle_key = opt.key.clone();
+            let count_text = opt.count.to_string();
+            list_items.push(
+                div()
+                    .id(("filter-item", i))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(24.))
+                    .mx(px(4.))
+                    .px(px(6.))
+                    .rounded(theme.radius.sm)
+                    .cursor_pointer()
+                    .text_xs()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_filter_value(&toggle_key, cx)))
+                    .child(checkbox_box(checked, false, theme))
+                    .child(div().min_w_0().flex_1().truncate().child(display))
+                    .child(div().flex_shrink_0().text_color(colors.muted_foreground).child(count_text))
+                    .into_any_element(),
+            );
+        }
+        let has_overflow = visible_total > MAX_FILTER_LIST_RENDERED;
+        if has_overflow {
+            list_items.push(
+                div()
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(format!(
+                        "已显示前 {MAX_FILTER_LIST_RENDERED} / {visible_total} 项，请用搜索缩小范围"
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let rendered_rows = visible_total.min(MAX_FILTER_LIST_RENDERED) + usize::from(has_overflow);
+        ((rendered_rows as f32) * 24.0 + 8.0).min(210.0)
+    };
+
+    let list_area = div()
+        .relative()
+        .w_full()
+        .h(px(list_h))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("filter-value-list")
+                .size_full()
+                .track_scroll(&popup.scroll_handle)
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_full()
+                        .py(px(4.))
+                        .pr(px(10.))
+                        .children(list_items),
+                ),
+        )
+        .child(
+            scroll_area_scrollbar_for("filter-value-scrollbar", &popup.scroll_handle, cx)
+                .mode(ScrollbarMode::Always),
+        );
+
+    deferred(
+        div()
+            .id("filter-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.close_filter_popup(cx);
+            }))
+            .child(
+                div()
+                    .id("filter-popup")
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(popup_w))
+                    .occlude()
+                    .bg(colors.popover)
+                    .text_color(colors.popover_foreground)
+                    .border_1()
+                    .border_color(colors.border)
+                    .rounded(theme.radius.lg)
+                    .shadow(theme.shadows.lg.to_vec())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .py(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(format!("{} · 筛选", popup.title)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!("{visible_total} 项")),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .child(Input::new(&popup.search_input).aria_label("筛选值").h(px(28.)).text_xs()),
+                )
+                .child(modes)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .child(
+                            Button::new("filter-sort-asc")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                                .aria_label("升序排序")
+                                .on_click(cx.listener(|this, _, _, cx| this.sort_filter_options(true, cx)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(svg().path("icons/lucide/arrow-up.svg").size(px(12.)).text_color(colors.foreground))
+                                        .child("A-Z"),
+                                ),
+                        )
+                        .child(
+                            Button::new("filter-sort-desc")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                                .aria_label("降序排序")
+                                .on_click(cx.listener(|this, _, _, cx| this.sort_filter_options(false, cx)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(svg().path("icons/lucide/arrow-down.svg").size(px(12.)).text_color(colors.foreground))
+                                        .child("Z-A"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("filter-select-all")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(26.))
+                        .px(px(10.))
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .cursor_pointer()
+                        .text_xs()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_filter_all(cx)))
+                        .child(checkbox_box(tri == Some(true), tri.is_none(), theme))
+                        .child(div().flex_1().child("全选"))
+                        .child(div().text_color(colors.muted_foreground).child(format!("{visible_checked}/{visible_total}"))),
+                )
+                .child(list_area)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .pt(px(4.))
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .child(
+                            Button::new("filter-clear")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Xs)
+                                .label("清除")
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_filter_popup(cx))),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("filter-cancel")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| this.close_filter_popup(cx))),
+                        )
+                        .child(
+                            Button::new("filter-ok")
+                                .variant(ButtonVariant::Default)
+                                .size(ButtonSize::Xs)
+                                .label("确定")
+                                .on_click(cx.listener(|this, _, _, cx| this.apply_filter_popup(cx))),
+                        ),
+                ),
+        ),
+    )
+    .with_priority(POPUP_PRIORITY)
+}
+
+fn theme_switcher(current: Appearance) -> impl IntoElement {
+    let options = [
+        ("theme-light", "浅色", "切换到浅色主题", Appearance::Light),
+        ("theme-dark", "深色", "切换到深色主题", Appearance::Dark),
+        ("theme-system", "跟随系统", "跟随系统明暗主题", Appearance::System),
+    ];
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(2.))
+        .mr(px(4.))
+        .when(cfg!(target_os = "windows"), |el| el.occlude())
+        .children(options.into_iter().map(|(id, label, aria, target)| {
+            let active = current == target;
+            Button::new(id)
+                .size(ButtonSize::Xs)
+                .variant(if active {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .aria_label(aria)
+                .label(label)
+                .on_click(move |_, _, cx| {
+                    UiTheme::set_appearance(cx, target);
+                    fix_table_selection_overlay(cx);
+                })
+        }))
 }
 
 fn diff_summary_bar(
     data: &DiffData,
     sides: (bool, bool),
+    filter_info: (usize, usize),
     palette: DiffPalette,
-    muted: Rgba,
+    colors: &gpuicn::UiColors,
+    clear_filters: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
 ) -> impl IntoElement {
+    let muted = colors.muted_foreground;
+    let (active_filters, visible_rows) = filter_info;
     let mut bar = div().flex().flex_wrap().items_center().gap(px(8.)).text_sm();
     match sides {
         (true, false) => {
@@ -1432,35 +2374,51 @@ fn diff_summary_bar(
         _ => {}
     }
     if data.diff_count == 0 && data.left_only_cols == 0 && data.right_only_cols == 0 {
-        return bar
+        bar = bar
             .child(diff_pill("✓ 完全一致", palette.added_bg, palette.added_fg))
             .child(div().text_color(muted).child(format!("共 {} 行 · {} 列", data.rows(), data.columns.len())));
+    } else {
+        if data.changed_cells > 0 {
+            bar = bar.child(diff_pill(format!("~ {} 处值变更", data.changed_cells), palette.changed_bg, palette.changed_fg));
+        }
+        if data.diff_count != data.changed_cells {
+            bar = bar.child(div().text_xs().text_color(muted).child(format!("{} 个差异单元格", data.diff_count)));
+        }
+        bar = bar.child(div().text_xs().text_color(muted).child(format!("行({}/{})", data.left.rows, data.right.rows)));
+        if data.left_only_rows > 0 {
+            bar = bar.child(diff_pill(format!("-{} 仅左行", data.left_only_rows), palette.removed_bg, palette.removed_fg));
+        }
+        if data.right_only_rows > 0 {
+            bar = bar.child(diff_pill(format!("+{} 仅右行", data.right_only_rows), palette.added_bg, palette.added_fg));
+        }
+        if data.changed_rows > 0 {
+            bar = bar.child(diff_pill(format!("~{} 变更行", data.changed_rows), palette.changed_bg, palette.changed_fg));
+        }
+        bar = bar.child(div().text_xs().text_color(muted).child(format!("列({})", data.columns.len())));
+        if data.left_only_cols > 0 {
+            bar = bar.child(diff_pill(format!("-{} 仅左列", data.left_only_cols), palette.removed_bg, palette.removed_fg));
+        }
+        if data.right_only_cols > 0 {
+            bar = bar.child(diff_pill(format!("+{} 仅右列", data.right_only_cols), palette.added_bg, palette.added_fg));
+        }
+        if data.changed_cols > 0 {
+            bar = bar.child(diff_pill(format!("~{} 变更列", data.changed_cols), palette.changed_bg, palette.changed_fg));
+        }
     }
-    if data.changed_cells > 0 {
-        bar = bar.child(diff_pill(format!("~ {} 处值变更", data.changed_cells), palette.changed_bg, palette.changed_fg));
-    }
-    if data.diff_count != data.changed_cells {
-        bar = bar.child(div().text_xs().text_color(muted).child(format!("{} 个差异单元格", data.diff_count)));
-    }
-    bar = bar.child(div().text_xs().text_color(muted).child(format!("行({}/{})", data.left.rows, data.right.rows)));
-    if data.left_only_rows > 0 {
-        bar = bar.child(diff_pill(format!("-{} 仅左行", data.left_only_rows), palette.removed_bg, palette.removed_fg));
-    }
-    if data.right_only_rows > 0 {
-        bar = bar.child(diff_pill(format!("+{} 仅右行", data.right_only_rows), palette.added_bg, palette.added_fg));
-    }
-    if data.changed_rows > 0 {
-        bar = bar.child(diff_pill(format!("~{} 变更行", data.changed_rows), palette.changed_bg, palette.changed_fg));
-    }
-    bar = bar.child(div().text_xs().text_color(muted).child(format!("列({})", data.columns.len())));
-    if data.left_only_cols > 0 {
-        bar = bar.child(diff_pill(format!("-{} 仅左列", data.left_only_cols), palette.removed_bg, palette.removed_fg));
-    }
-    if data.right_only_cols > 0 {
-        bar = bar.child(diff_pill(format!("+{} 仅右列", data.right_only_cols), palette.added_bg, palette.added_fg));
-    }
-    if data.changed_cols > 0 {
-        bar = bar.child(diff_pill(format!("~{} 变更列", data.changed_cols), palette.changed_bg, palette.changed_fg));
+    if active_filters > 0 {
+        bar = bar
+            .child(diff_pill(
+                format!("筛选 {}/{} 行（{} 列）", visible_rows, data.rows(), active_filters),
+                colors.info.opacity(0.14),
+                colors.info,
+            ))
+            .child(
+                Button::new("clear-all-filters")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Xs)
+                    .label("清除筛选")
+                    .on_click(clear_filters),
+            );
     }
     bar
 }
@@ -1543,7 +2501,7 @@ fn folder_card(
                             row.child(Button::new(clear_id).variant(ButtonVariant::Ghost)
                                 .label("清空").on_click(clear))
                         })
-                        .child(Button::new(title).variant(ButtonVariant::Outline).disabled(choosing_folder)
+                        .child(Button::new(title).variant(ButtonVariant::Default).disabled(choosing_folder)
                             .label("选择文件夹…").on_click(browse))))
                 .child(div().text_sm().truncate().child(path))
                 .child(Select::new(&side.select).w_full().aria_label(title)
@@ -1623,11 +2581,14 @@ fn value_detail(
             } else {
                 colors.foreground
             };
-            let has_tags = segments
-                .iter()
-                .any(|seg| matches!(seg, DetailSegment::InvisibleTag { .. }));
+            let has_tags = segments.iter().any(|seg| {
+                matches!(
+                    seg,
+                    DetailSegment::InvisibleTag { .. } | DetailSegment::MissingTag { .. }
+                )
+            });
 
-            let render_tag = |hex: String, changed: bool| {
+            let render_tag = |tag_text: String, changed: bool| {
                 let (tag_bg, tag_border, tag_fg, tag_weight) = if changed {
                     (char_bg, bar, emphasis_fg, FontWeight::BOLD)
                 } else if is_one_sided_present {
@@ -1637,17 +2598,17 @@ fn value_detail(
                 };
                 div()
                     .flex_shrink_0()
-                    .rounded(px(4.))
+                    .rounded(px(999.))
                     .border_1()
                     .border_color(tag_border)
                     .bg(tag_bg)
-                    .px(px(4.))
+                    .px(px(6.))
                     .py(px(1.))
                     .mx(px(1.))
                     .text_xs()
                     .font_weight(tag_weight)
                     .text_color(tag_fg)
-                    .child(hex)
+                    .child(tag_text)
             };
 
             let render_styled_text = |text: String, changed_ranges: Vec<Range<usize>>| {
@@ -1743,6 +2704,9 @@ fn value_detail(
                         DetailSegment::InvisibleTag { hex, changed } => {
                             flow = flow.child(render_tag(hex, changed));
                         }
+                        DetailSegment::MissingTag { label, changed } => {
+                            flow = flow.child(render_tag(label, changed));
+                        }
                     }
                 }
                 if side.is_text {
@@ -1754,6 +2718,13 @@ fn value_detail(
     };
 
     box_el.child(header).child(body)
+}
+
+fn app_logo() -> std::sync::Arc<gpui_kit::Image> {
+    std::sync::Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        include_bytes!("../assets/logo.png").to_vec(),
+    ))
 }
 
 fn main() {
@@ -1786,14 +2757,18 @@ mod tests {
         assert_eq!(diff.rows(), 1);
     }
 
+    fn test_grid(data: DiffData) -> Grid {
+        Grid::new(data, Rc::new(|_, _, _, _| {}))
+    }
+
     #[test]
     fn highlights_only_the_changed_cells_at_full_numeric_precision() {
         let number = 3.25_f64;
         let next_number = f64::from_bits(number.to_bits() + 1);
         let left = dataset([("N", vec![Cell::Number(number), Cell::Number(5.)]), ("T", vec![Cell::Text("旧".into()), Cell::Text("x".into())])]);
         let right = dataset([("N", vec![Cell::Number(next_number), Cell::Number(5.)]), ("T", vec![Cell::Text("新".into()), Cell::Text("x".into())])]);
-        let grid = Grid(DiffData::build(left, right));
-        assert_eq!(grid.0.diff_count, 2);
+        let grid = test_grid(DiffData::build(left, right));
+        assert_eq!(grid.data.diff_count, 2);
         assert!(grid.cell_text(0, 0).1);
         assert_eq!(grid.cell_text(0, 1), ("\"旧\" → \"新\"".into(), true));
         assert_eq!(grid.cell_text(1, 0), ("5".into(), false));
@@ -1803,9 +2778,9 @@ mod tests {
     fn distinguishes_absent_rows_or_columns_from_sas_missing() {
         let left = dataset([("A", vec![Cell::Number(1.)]), ("LEFT", vec![Cell::Missing(None)])]);
         let right = dataset([("A", vec![Cell::Number(1.), Cell::Missing(Some('A'))]), ("RIGHT", vec![Cell::Number(3.), Cell::Number(4.)])]);
-        let grid = Grid(DiffData::build(left, right));
-        assert_eq!(grid.0.rows(), 2);
-        assert_eq!(grid.0.diff_count, 4);
+        let grid = test_grid(DiffData::build(left, right));
+        assert_eq!(grid.data.rows(), 2);
+        assert_eq!(grid.data.diff_count, 4);
         assert_eq!(grid.cell_text(0, 1), (". → [不存在]".into(), true));
         assert_eq!(grid.cell_text(1, 0), ("[不存在] → .A".into(), true));
         assert_eq!(grid.cell_text(1, 1), (String::new(), false));
@@ -1953,14 +2928,14 @@ mod tests {
         assert!(!is_invisible_tag_char('A'));
         assert!(!is_invisible_tag_char('中'));
         for (ch, expected) in [
-            ('\0', "0x00"),
-            ('\t', "0x09"),
-            ('\n', "0x0A"),
-            ('\r', "0x0D"),
-            ('\u{00A0}', "0xA0"),
-            ('\u{200B}', "0x200B"),
-            ('\u{3000}', "0x3000"),
-            ('\u{FEFF}', "0xFEFF"),
+            ('\0', "00X"),
+            ('\t', "09X"),
+            ('\n', "0AX"),
+            ('\r', "0DX"),
+            ('\u{00A0}', "A0X"),
+            ('\u{200B}', "200BX"),
+            ('\u{3000}', "3000X"),
+            ('\u{FEFF}', "FEFFX"),
         ] {
             assert!(is_invisible_tag_char(ch), "expected {expected} to be tagged");
             assert_eq!(invisible_hex(ch), expected);
@@ -1990,9 +2965,9 @@ mod tests {
             build_detail_segments(&l),
             vec![
                 DetailSegment::Text { text: "a".into(), changed_ranges: vec![] },
-                DetailSegment::InvisibleTag { hex: "0x09".into(), changed: false },
+                DetailSegment::InvisibleTag { hex: "09X".into(), changed: false },
                 DetailSegment::Text { text: "b".into(), changed_ranges: vec![] },
-                DetailSegment::InvisibleTag { hex: "0x0A".into(), changed: false },
+                DetailSegment::InvisibleTag { hex: "0AX".into(), changed: false },
                 DetailSegment::Text { text: "c".into(), changed_ranges: vec![] },
             ]
         );
@@ -2000,10 +2975,10 @@ mod tests {
             build_detail_segments(&r),
             vec![
                 DetailSegment::Text { text: "a".into(), changed_ranges: vec![] },
-                DetailSegment::InvisibleTag { hex: "0x09".into(), changed: false },
+                DetailSegment::InvisibleTag { hex: "09X".into(), changed: false },
                 DetailSegment::Text { text: "b".into(), changed_ranges: vec![] },
-                DetailSegment::InvisibleTag { hex: "0x0D".into(), changed: true },
-                DetailSegment::InvisibleTag { hex: "0x0A".into(), changed: false },
+                DetailSegment::InvisibleTag { hex: "0DX".into(), changed: true },
+                DetailSegment::InvisibleTag { hex: "0AX".into(), changed: false },
                 DetailSegment::Text { text: "c".into(), changed_ranges: vec![] },
             ]
         );
@@ -2020,7 +2995,7 @@ mod tests {
             build_detail_segments(&r),
             vec![
                 DetailSegment::Text { text: "a".into(), changed_ranges: vec![] },
-                DetailSegment::InvisibleTag { hex: "0xA0".into(), changed: true },
+                DetailSegment::InvisibleTag { hex: "A0X".into(), changed: true },
                 DetailSegment::Text { text: "b".into(), changed_ranges: vec![] },
             ]
         );
@@ -2040,5 +3015,133 @@ mod tests {
                 changed_ranges: vec![6..9],
             }]
         );
+    }
+
+    #[test]
+    fn missing_values_render_as_distinct_tags_in_detail() {
+        let (left, right) = build_detail_sides(
+            Some(&Cell::Missing(Some('A'))),
+            Some(&Cell::Number(1.5)),
+            CellDiff::Changed,
+        );
+        assert_eq!(left.type_label, "特殊缺失值");
+        assert_eq!(
+            left.segments,
+            Some(vec![DetailSegment::MissingTag {
+                label: ".A".into(),
+                changed: true,
+            }])
+        );
+        assert_eq!(right.type_label, "数值");
+        assert_eq!(
+            right.segments,
+            Some(vec![DetailSegment::Text {
+                text: "1.5".into(),
+                changed_ranges: vec![0..3],
+            }])
+        );
+
+        let (left, right) = build_detail_sides(
+            Some(&Cell::Missing(None)),
+            Some(&Cell::Missing(None)),
+            CellDiff::Same,
+        );
+        assert_eq!(left.type_label, "缺失值");
+        assert_eq!(right.type_label, "缺失值");
+        assert_eq!(
+            left.segments,
+            Some(vec![DetailSegment::MissingTag {
+                label: ".".into(),
+                changed: false,
+            }])
+        );
+        assert_eq!(
+            right.segments,
+            Some(vec![DetailSegment::MissingTag {
+                label: ".".into(),
+                changed: false,
+            }])
+        );
+    }
+
+    #[test]
+    fn filter_match_modes_cover_all_six_operators() {
+        assert!(FilterMatchMode::Contains.matches("RGT-419B-102", "419b"));
+        assert!(!FilterMatchMode::Contains.matches("RGT-419B-102", "999"));
+        assert!(FilterMatchMode::StartsWith.matches("RGT-419B-102", "rgt"));
+        assert!(!FilterMatchMode::StartsWith.matches("RGT-419B-102", "419b"));
+        assert!(FilterMatchMode::EndsWith.matches("RGT-419B-102", "102"));
+        assert!(!FilterMatchMode::EndsWith.matches("RGT-419B-102", "419b"));
+        assert!(FilterMatchMode::NotContains.matches("RGT-419B-102", "999"));
+        assert!(!FilterMatchMode::NotContains.matches("RGT-419B-102", "419b"));
+        assert!(FilterMatchMode::NotStartsWith.matches("RGT-419B-102", "abc"));
+        assert!(!FilterMatchMode::NotStartsWith.matches("RGT-419B-102", "rgt"));
+        assert!(FilterMatchMode::NotEndsWith.matches("RGT-419B-102", "999"));
+        assert!(!FilterMatchMode::NotEndsWith.matches("RGT-419B-102", "102"));
+    }
+
+    #[test]
+    fn excel_filter_cascades_across_columns_and_row_status() {
+        let left = dataset([
+            ("SITE", vec![Cell::Text("S1".into()), Cell::Text("S1".into()), Cell::Text("S2".into()), Cell::Text("S2".into())]),
+            ("VAL", vec![Cell::Number(1.), Cell::Number(2.), Cell::Number(3.), Cell::Number(4.)]),
+            ("OLD_COL", vec![Cell::Number(10.), Cell::Number(20.), Cell::Number(30.), Cell::Number(40.)]),
+        ]);
+        let right = dataset([
+            ("SITE", vec![Cell::Text("S1".into()), Cell::Text("S1".into()), Cell::Text("S2".into())]),
+            ("VAL", vec![Cell::Number(1.), Cell::Number(9.), Cell::Number(3.)]),
+        ]);
+        let mut grid = test_grid(DiffData::build(left, right));
+        assert_eq!(grid.visible_rows, vec![0, 1, 2, 3]);
+
+        // Filter row status to changed + left-only
+        let status_opts = grid.filter_options(&FilterKey::RowStatus);
+        assert_eq!(status_opts.len(), 3);
+        assert_eq!(status_opts[0].value, "~ 变更行");
+        assert_eq!(status_opts[1].value, "- 仅左行");
+        assert_eq!(status_opts[2].value, "无差异行");
+        grid.apply_filter(
+            FilterKey::RowStatus,
+            HashSet::from(["~ 变更行".to_owned()]),
+            status_opts.len(),
+            false,
+        );
+        assert_eq!(grid.visible_rows, vec![1]);
+        assert_eq!(grid.active_filter_count(), 1);
+
+        // Cascading SITE options only reflect rows matching RowStatus filter
+        let site_opts = grid.filter_options(&FilterKey::Column("SITE".into()));
+        assert_eq!(site_opts.len(), 1);
+        assert_eq!(site_opts[0].value, "\"S1\"");
+        assert_eq!(site_opts[0].count, 1);
+
+        // Filter OLD_COL as well, then replace_data without OLD_COL prunes it
+        let old_col_key = FilterKey::Column("OLD_COL".into());
+        grid.apply_filter(old_col_key.clone(), HashSet::from(["20".to_owned()]), 1, true);
+        assert_eq!(grid.active_filter_count(), 2);
+        assert_eq!(grid.visible_rows, vec![1]);
+
+        let updated_left = dataset([
+            ("SITE", vec![Cell::Text("S1".into()), Cell::Text("S1".into())]),
+            ("VAL", vec![Cell::Number(1.), Cell::Number(2.)]),
+        ]);
+        let updated_right = dataset([
+            ("SITE", vec![Cell::Text("S1".into()), Cell::Text("S1".into())]),
+            ("VAL", vec![Cell::Number(1.), Cell::Number(8.)]),
+        ]);
+        grid.replace_data(DiffData::build(updated_left, updated_right));
+        assert!(!grid.is_filtered(&old_col_key));
+        assert!(grid.is_filtered(&FilterKey::RowStatus));
+        assert_eq!(grid.visible_rows, vec![1]);
+
+        // Clearing single filter and all filters restores all rows
+        grid.clear_filter(&FilterKey::RowStatus);
+        assert_eq!(grid.visible_rows, vec![0, 1]);
+        assert_eq!(grid.active_filter_count(), 0);
+        grid.apply_filter(FilterKey::RowStatus, HashSet::from(["~ 变更行".to_owned()]), 2, false);
+        assert_eq!(grid.visible_rows, vec![1]);
+        grid.clear_all_filters();
+        assert_eq!(grid.visible_rows, vec![0, 1]);
+        assert_eq!(grid.active_filter_count(), 0);
     }
 }

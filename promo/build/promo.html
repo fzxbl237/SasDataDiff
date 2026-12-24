@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SasDataDiff Promo</title>
+<link rel="stylesheet" href="promo.css">
+</head>
+<body>
+<div id="stage">
+  <div id="bg">
+    <div class="blob b1" id="blob1"></div>
+    <div class="blob b2" id="blob2"></div>
+    <div class="blob b3" id="blob3"></div>
+    <div class="grid"></div>
+    <div id="particles"></div>
+    <div class="vignette"></div>
+  </div>
+
+  <!-- Scene 1: Hook -->
+  <div class="scene" id="s1">
+    <div class="s1-left">
+      <div class="s1-eyebrow" id="s1-eyebrow"><span class="dot"></span>SAS 数据核对现场</div>
+      <div class="s1-h1" id="s1-l1">两个版本的<br><span class="grad">SAS 数据集</span></div>
+      <div class="s1-h2" id="s1-l2">还在<span class="danger">肉眼逐行<i class="strike-line" id="s1-strike"></i></span>比对？</div>
+      <div class="s1-sub" id="s1-sub">几十列、上千行，一个单元格的差异<br>就可能悄悄溜走。</div>
+      <div class="s1-foot" id="s1-foot"><span class="arrow-line"></span>差异，往往藏在一个字符里</div>
+    </div>
+    <div class="s1-right" id="s1-visual">
+      <div class="s1-q" id="s1-q">?</div>
+      <div class="data-card dc-a" id="card-a"></div>
+      <div class="data-card dc-b" id="card-b"></div>
+      <div class="scan-beam" id="s1-beam"></div>
+      <div class="s1-diff" id="s1-diff">
+        <div class="sd-title"><span class="sd-badge">细节预警</span>就差一个空格？</div>
+        <div class="sd-row"><span class="sd-tag l">左</span><span>阿司匹林肠溶片</span></div>
+        <div class="sd-row"><span class="sd-tag r">右</span><span>阿司匹林<span class="mini-space">␣</span>肠溶片</span></div>
+        <div class="sd-note">肉眼，真的能一眼看出来吗？</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scene 2: Intro -->
+  <div class="scene" id="s2">
+    <div class="s2-wrap">
+      <div class="s2-logo-wrap">
+        <div class="orbit-ring ring1" id="ring1"></div>
+        <div class="orbit-ring ring2" id="ring2"></div>
+        <div class="orbit-ring ring3" id="ring3"></div>
+        <div class="orbit-dot" id="orbit-dot"></div>
+        <div class="s2-logo" id="s2-logo"></div>
+      </div>
+      <div class="brand-name" id="s2-name">SasDataDiff</div>
+      <div class="brand-sub" id="s2-sub">SAS 数据集对比</div>
+      <div class="brand-line" id="s2-line">基于 <b>Rust</b> 与 <b>gpui</b> 的桌面端工具 · 让数据集差异一目了然</div>
+      <div class="s2-chips" id="s2-chips">
+        <span class="chip"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>自动比较</span>
+        <span class="chip"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>逐行逐列</span>
+        <span class="chip"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>本地桌面</span>
+        <span class="chip"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>明暗主题</span>
+      </div>
+      <div class="float-tag ft1" id="ft1">sas7bdat</div>
+      <div class="float-tag ft2" id="ft2">字符级差异</div>
+      <div class="float-tag ft3" id="ft3">f64 原始精度</div>
+      <div class="float-tag ft4" id="ft4">自动刷新</div>
+    </div>
+  </div>
+
+  <!-- Scene 3: Auto compare -->
+  <div class="scene" id="s3">
+    <div class="corner-brand"><div class="cb-logo logo-slot"></div><span class="cb-name">SasDataDiff</span><span class="cb-sub">SAS 数据集对比</span></div>
+    <div class="scene-tag">01 · 自动比较</div>
+    <div class="app-window" id="app-window">
+      <div class="titlebar">
+        <div class="tb-left"><div class="tb-logo logo-slot"></div><span class="tb-title">SAS 数据集对比</span></div>
+        <div class="tb-status"><i></i>已开启本地变动自动刷新</div>
+        <div class="tb-right"><span>☾</span><span class="tb-win"><span>—</span><span>□</span><span>×</span></span></div>
+      </div>
+      <div class="app-body">
+        <div class="cards-row">
+          <div class="dataset-card" id="card-left">
+            <div class="dc-head"><span class="dc-accent left"></span><span class="dc-title">左侧数据集</span><span class="dc-side">LEFT</span><span class="dc-check">✓</span></div>
+            <div class="dc-path"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span id="left-path-text">尚未选择文件夹</span></div>
+            <div class="dc-controls">
+              <div class="fake-select"><span id="left-select-text">选择 SAS7BDAT 文件</span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></div>
+              <button class="fake-btn" id="btn-left-browse">选择文件夹…</button>
+              <button class="fake-btn ghost" id="btn-left-clear">清空</button>
+            </div>
+          </div>
+          <div class="dataset-card" id="card-right">
+            <div class="dc-head"><span class="dc-accent right"></span><span class="dc-title">右侧数据集</span><span class="dc-side">RIGHT</span><span class="dc-check">✓</span></div>
+            <div class="dc-path"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span id="right-path-text">尚未选择文件夹</span></div>
+            <div class="dc-controls">
+              <div class="fake-select"><span id="right-select-text">选择 SAS7BDAT 文件</span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></div>
+              <button class="fake-btn" id="btn-right-browse">选择文件夹…</button>
+              <button class="fake-btn ghost" id="btn-right-clear">清空</button>
+            </div>
+          </div>
+        </div>
+        <div class="summary-bar">
+          <div class="sum-layer" id="sum-empty"><span class="sum-status">选择任意一侧 SAS 文件即可自动比较</span></div>
+          <div class="sum-layer" id="sum-loading"><span class="sum-spinner" id="sum-spinner"></span><span class="sum-status">正在读取并比较数据…</span></div>
+          <div class="sum-layer" id="sum-data">
+            <span class="sum-pill amber">~ 3 处值变更</span>
+            <span class="sum-pill rose">-1 仅左行</span>
+            <span class="sum-pill green">+1 仅右行</span>
+            <span class="sum-meta">行(10/10) 列(6)</span>
+            <span class="sum-meta">13 个差异单元格</span>
+            <span class="sum-spacer"></span>
+            <span class="sum-meta">按行序和变量名对齐</span>
+          </div>
+        </div>
+        <div class="table-wrap"><table class="diff-table" id="diff-table"></table></div>
+        <div class="detail-box" id="s3-detail-box">
+          <div class="detail-ph" id="s3-detail-ph"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H4zM8 20h8M12 16v4"/><path d="M9 9h6M9 12h4"/></svg>单击任意单元格，查看左右完整值与字符级差异</div>
+        </div>
+      </div>
+    </div>
+    <div class="callout" id="callout-a">
+      <div class="callout-title"><i></i>列按变量名对齐</div>
+      <div class="align-row"><span class="align-label">左</span><span class="col-chip c1">ID</span><span class="col-chip c2">age</span><span class="col-chip c3">SEX</span><span class="col-chip c4">TRT</span><span class="col-chip c5">AVAL</span></div>
+      <div class="align-row"><span class="align-label">右</span><span class="col-chip c5">AVAL</span><span class="col-chip c3">SEX</span><span class="col-chip c2">AGE</span><span class="col-chip c4">TRT</span><span class="col-chip c1">id</span></div>
+      <div class="callout-note">顺序不同 · 大小写不敏感 · 依然一一对齐</div>
+    </div>
+    <div class="callout" id="callout-b">
+      <div class="callout-title"><i></i>行按行号对齐</div>
+      <div class="b-row"><span class="b-val changed">55 → 56</span><span>值变更：旧值 → 新值</span></div>
+      <div class="b-row"><span class="b-val left">- 仅左</span><span>仅左侧存在（删除）</span></div>
+      <div class="b-row"><span class="b-val right">+ 仅右</span><span>仅右侧存在（新增）</span></div>
+      <div class="callout-note">[不存在] 与 SAS 缺失值（. / .A）严格区分</div>
+    </div>
+    <div class="cursor" id="cursor-s3">
+      <svg width="34" height="40" viewBox="0 0 34 40"><path d="M4 3 L28 19 L18 21.5 L23.5 34 L18.5 36.2 L13 23.8 L4 30.5 Z" fill="#ffffff" stroke="#0b1220" stroke-width="2" stroke-linejoin="round"/></svg>
+      <div class="ripple"></div>
+    </div>
+  </div>
+
+  <!-- Scene 4: Detail panel -->
+  <div class="scene" id="s4">
+    <div class="corner-brand"><div class="cb-logo logo-slot"></div><span class="cb-name">SasDataDiff</span><span class="cb-sub">SAS 数据集对比</span></div>
+    <div class="scene-tag">02 · 值详情</div>
+    <div class="s4-head" id="s4-head">
+      <span class="s4-eyebrow">值详情面板</span>
+      <h1>单击单元格，看清每一处差异</h1>
+    </div>
+    <div class="s4-hint" id="s4-hint">完整值 · 字符级差异 · 不可见字符 · f64 原始精度</div>
+    <div class="s4-table-card" id="s4-table-card">
+      <table class="diff-table s4-table">
+        <thead><tr><th style="width:86px">行号</th><th style="width:130px">SUBJID</th><th style="width:150px">AGE</th><th style="width:110px">SEX</th><th style="width:46%">TRT</th><th>AVAL</th></tr></thead>
+        <tbody>
+          <tr>
+            <td class="rownum">5</td><td>005</td><td>47</td><td>男</td><td>阿托伐他汀钙片</td><td>12.9</td>
+          </tr>
+          <tr>
+            <td class="rownum">6</td><td>006</td>
+            <td class="changed"><span class="old">55</span><span class="arrow">→</span><span class="new">56</span></td>
+            <td>女</td>
+            <td class="changed trt-selected" id="s4-tr-cell"><span class="old">阿司匹林肠溶片</span><span class="arrow">→</span><span class="new">阿司匹林 肠溶片</span></td>
+            <td>10.4</td>
+          </tr>
+          <tr class="row-left">
+            <td class="rownum">7<span class="rowpill left">仅左</span></td><td class="left-only">007</td><td class="left-only">63</td><td class="left-only">男</td><td class="left-only">阿司匹林肠溶片</td><td class="left-only">8.7</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="s4-detail" id="s4-detail">
+      <div class="dp-head">
+        <div class="dp-title">第 6 行 · TRT</div>
+        <div class="dp-badges"><span class="pill amber">值变更</span><span class="pill muted">文本</span></div>
+      </div>
+      <div class="dp-values">
+        <div class="dp-block left" id="s4-block-left">
+          <div class="dp-label"><span class="minus">-</span> 左侧值 <span class="type-chip">文本</span></div>
+          <div class="dp-val">阿司匹林肠溶片</div>
+        </div>
+        <div class="dp-block right" id="s4-block-right">
+          <div class="dp-label"><span class="plus">+</span> 右侧值 <span class="type-chip">文本</span></div>
+          <div class="dp-val">阿司匹林<span class="ins-space" id="s4-ins"><span class="sp-glyph">␣</span><span class="hex-tag">20</span></span>肠溶片</div>
+        </div>
+      </div>
+      <div class="dp-foot">
+        <span class="dp-legend"><i></i>字符级差异高亮</span>
+        <span class="dp-hex" id="s4-hex-note">不可见字符以十六进制展示：U+0020 · HEX <code>0x20</code></span>
+      </div>
+    </div>
+    <div class="s4-num-card" id="s4-num-card">
+      <div class="nc-eyebrow">数值比较 · f64 原始精度</div>
+      <div class="nc-title">微小的差异，也不会漏掉</div>
+      <div class="nc-rows">
+        <div class="nc-row"><span class="nc-side old">左</span><code>0.30000000000000004</code></div>
+        <div class="nc-row"><span class="nc-side new">右</span><code>0.3</code></div>
+      </div>
+      <div class="nc-foot"><span class="pill amber">值变更</span><span>不四舍五入 · 按 f64 原始精度比较</span></div>
+    </div>
+    <div class="cursor" id="cursor-s4">
+      <svg width="34" height="40" viewBox="0 0 34 40"><path d="M4 3 L28 19 L18 21.5 L23.5 34 L18.5 36.2 L13 23.8 L4 30.5 Z" fill="#ffffff" stroke="#0b1220" stroke-width="2" stroke-linejoin="round"/></svg>
+      <div class="ripple"></div>
+    </div>
+  </div>
+
+  <!-- Scene 5: More features -->
+  <div class="scene" id="s5">
+    <div class="corner-brand"><div class="cb-logo logo-slot"></div><span class="cb-name">SasDataDiff</span><span class="cb-sub">SAS 数据集对比</span></div>
+    <div class="scene-tag">03 · 更多细节</div>
+    <div class="s5-head" id="s5-head">
+      <div class="s5-eyebrow">更多贴心细节</div>
+      <div class="s5-title">为可靠的数据核对而生</div>
+      <div class="s5-sub">编码、刷新、主题，每一处都替你想到了</div>
+    </div>
+    <div class="s5-card" id="s5c1" style="left:70px">
+      <div class="s5-visual">
+        <div class="enc-chips" id="enc-chips">
+          <span class="enc-chip" data-i="0">UTF-8</span>
+          <span class="enc-chip" data-i="1">GBK</span>
+          <span class="enc-chip" data-i="2">Big5</span>
+          <span class="enc-chip" data-i="3">Shift_JIS</span>
+        </div>
+        <div class="enc-sample"><code>B0 A1</code><span>→</span><b>自动解码，正确显示</b></div>
+      </div>
+      <h3>多编码自动识别</h3>
+      <p>按数据集元数据解码字符变量，支持 UTF-8、GBK/CP936、Big5、Shift_JIS 等；无法解码时回退原始字节展示。</p>
+    </div>
+    <div class="s5-card" id="s5c2" style="left:680px">
+      <div class="s5-visual">
+        <div class="refresh-wrap">
+          <svg class="refresh-icon" id="refresh-icon" viewBox="0 0 100 100" fill="none">
+            <circle cx="50" cy="50" r="40" stroke="rgba(96,165,250,.22)" stroke-width="7"/>
+            <path d="M50 10 A40 40 0 0 1 86.6 30" stroke="#38bdf8" stroke-width="7" stroke-linecap="round"/>
+            <path d="M82 14 L87 31 L70 34" stroke="#38bdf8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M50 90 A40 40 0 0 1 13.4 70" stroke="#34d399" stroke-width="7" stroke-linecap="round"/>
+            <path d="M18 86 L13 69 L30 66" stroke="#34d399" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+            <ellipse cx="50" cy="50" rx="17" ry="26" stroke="rgba(148,163,184,.4)" stroke-width="4"/>
+            <path d="M31 50 H69 M35 38 H65 M35 62 H65" stroke="rgba(148,163,184,.4)" stroke-width="4" stroke-linecap="round"/>
+          </svg>
+          <div class="refresh-info">
+            <div class="refresh-file">adsl.sas7bdat<span class="refresh-badge">已更新</span></div>
+            <div class="refresh-time">2026-12-23 10:24:05</div>
+            <div class="refresh-done"><i></i>后台轮询文件与目录 · 表格自动刷新</div>
+          </div>
+        </div>
+      </div>
+      <h3>变动自动刷新</h3>
+      <p>本地文件被覆盖写入，或目录中新增、删除文件，都会自动感知并重新对比，无需手动重选。</p>
+    </div>
+    <div class="s5-card" id="s5c3" style="left:1290px">
+      <div class="s5-visual">
+        <div class="theme-mock">
+          <div class="tm-half dark">
+            <div class="tm-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>深色</div>
+            <div><div class="tm-line"></div><div class="tm-line short"></div><div class="tm-line"></div></div>
+          </div>
+          <div class="tm-half light">
+            <div class="tm-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>浅色</div>
+            <div><div class="tm-line"></div><div class="tm-line short"></div><div class="tm-line"></div></div>
+          </div>
+        </div>
+        <div class="theme-pill"><span class="tlabel">深色</span><span class="tlabel">浅色</span><div class="theme-knob" id="theme-knob"></div></div>
+      </div>
+      <h3>明暗主题自适应</h3>
+      <p>界面颜色跟随应用主题自动适配，深色与浅色模式都能保持清晰、舒适的阅读体验。</p>
+    </div>
+  </div>
+
+  <!-- Scene 6: Outro -->
+  <div class="scene" id="s6">
+    <div class="s6-wrap">
+      <div class="s6-glow" id="s6-glow"></div>
+      <div class="s6-ring" id="s6-ring1" style="width:520px;height:520px"></div>
+      <div class="s6-ring" id="s6-ring2" style="width:760px;height:760px"></div>
+      <div class="s6-logo" id="s6-logo"></div>
+      <div class="s6-name" id="s6-name">SasDataDiff</div>
+      <div class="s6-sub" id="s6-sub">SAS 数据集对比</div>
+      <div class="s6-divider" id="s6-div"></div>
+      <div class="s6-tagline" id="s6-tagline">让每一次数据核对，都<span class="kw" id="kw1">准确</span>、<span class="kw" id="kw2">快速</span>、<span class="kw" id="kw3">安心</span>。</div>
+      <div class="s6-foot" id="s6-foot"><b>Rust + gpui</b> 桌面原生 &nbsp;·&nbsp; 自动比较 &nbsp;·&nbsp; 逐行逐列 &nbsp;·&nbsp; 字符级差异 &nbsp;·&nbsp; 多编码识别</div>
+    </div>
+  </div>
+
+  <div id="fade-black"></div>
+</div>
+<script src="timeline.js"></script>
+<script src="promo.js"></script>
+</body>
+</html>

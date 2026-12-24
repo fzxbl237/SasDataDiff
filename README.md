@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" width="160" alt="SasDataDiff logo">
+</p>
+
 # SasDataDiff · SAS 数据集对比
 
 一个基于 Rust + [gpui](https://gpui.rs) 的桌面工具，用于直观对比两个 SAS 数据集（`.sas7bdat`）之间的差异。选择左右两个文件夹里的 SAS 文件即可自动比较，逐行逐列高亮差异，并支持单击单元格查看完整值与字符级差异。
