@@ -5,6 +5,7 @@ mod sas_format;
 use sas_format::SasFormat;
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fmt::Write as _,
     fs::File,
@@ -22,20 +23,21 @@ use std::{
 use gpuicn::{
     app::{AppConfig, run},
     button::{Button, ButtonSize, ButtonVariant},
+    combobox::combobox,
     input::{Input, InputEvent, InputState},
     scroll_area::scroll_area_scrollbar_for,
-    select::{Select, SelectEvent, SelectItem, SelectState},
+    select::{SelectEvent, SelectItem, SelectState},
     theme::{Appearance, ThemeMode, UiTheme},
     title_bar::{TitleBar, title_bar_window_options},
 };
 use gpui_kit::{
-    AnyElement, App as GpuiApp, AppContext as _, Background, ClickEvent, ClipboardItem, Context,
-    Div, Entity, Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _,
-    Pixels, Point, Render, Rgba, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task, Window,
-    WindowOptions,
-    base::{POPUP_PRIORITY, ScrollbarMode},
+    AnimationExt as _, AnyElement, App as GpuiApp, AppContext as _, Background, ClickEvent,
+    ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, Rgba, ScrollHandle, SharedString,
+    SpringAnimation, SpringConfig, Stateful, StatefulInteractiveElement as _, Styled as _,
+    StyledText, Subscription, Task, Window, WindowOptions,
+    base::{POPUP_PRIORITY, ScrollbarMode, actions::SelectDown},
     component::{
         Theme,
         table::{Column, DataTable, TableDelegate, TableEvent, TableState},
@@ -110,12 +112,663 @@ enum CellDiff {
     RightOnly,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiffViewMode {
+    #[default]
+    Unified,
+    Split,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridPane {
+    Unified,
+    SplitLeft,
+    SplitRight,
+}
+
+impl GridPane {
+    fn default_copy_mode(self) -> CopyMode {
+        match self {
+            Self::Unified => CopyMode::Display,
+            Self::SplitLeft => CopyMode::LeftOnly,
+            Self::SplitRight => CopyMode::RightOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AlignedRow {
+    left: Option<usize>,
+    right: Option<usize>,
+    diff: RowDiff,
+}
+
 struct AlignedColumn {
     name: String,
     left: Option<usize>,
     right: Option<usize>,
     diff: ColumnDiff,
     changed_cells: usize,
+}
+
+fn hash_cell(cell: &Cell, state: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    match cell {
+        Cell::Number(v) => {
+            0u8.hash(state);
+            let bits = if *v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
+            bits.hash(state);
+        }
+        Cell::Text(s) => {
+            1u8.hash(state);
+            s.hash(state);
+        }
+        Cell::Bytes(b) => {
+            2u8.hash(state);
+            b.hash(state);
+        }
+        Cell::Missing(t) => {
+            3u8.hash(state);
+            t.hash(state);
+        }
+    }
+}
+
+fn rows_equal_on(
+    left: &Dataset,
+    right: &Dataset,
+    lr: usize,
+    rr: usize,
+    shared_cols: &[(usize, usize)],
+    tolerance: f64,
+) -> bool {
+    shared_cols
+        .iter()
+        .all(|&(lc, rc)| cells_equal(&left.columns[lc][lr], &right.columns[rc][rr], tolerance))
+}
+
+fn row_similarity_on(
+    left: &Dataset,
+    right: &Dataset,
+    lr: usize,
+    rr: usize,
+    shared_cols: &[(usize, usize)],
+    tolerance: f64,
+) -> usize {
+    shared_cols
+        .iter()
+        .filter(|&&(lc, rc)| cells_equal(&left.columns[lc][lr], &right.columns[rc][rr], tolerance))
+        .count()
+}
+
+fn assign_canonical_row_ids(
+    left: &Dataset,
+    right: &Dataset,
+    shared_cols: &[(usize, usize)],
+) -> (Vec<u32>, Vec<u32>) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher as _;
+
+    let mut buckets: HashMap<u64, Vec<(bool, usize, u32)>> =
+        HashMap::with_capacity(left.rows.max(right.rows));
+    let mut next_id = 0u32;
+
+    let hash_row = |ds: &Dataset, row: usize, is_left: bool| -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for &(lc, rc) in shared_cols {
+            let col = if is_left { lc } else { rc };
+            hash_cell(&ds.columns[col][row], &mut hasher);
+        }
+        hasher.finish()
+    };
+
+    let mut left_ids = Vec::with_capacity(left.rows);
+    for lr in 0..left.rows {
+        let h = hash_row(left, lr, true);
+        let bucket = buckets.entry(h).or_default();
+        let found = bucket.iter().find_map(|&(is_l, r, id)| {
+            if is_l {
+                let eq = shared_cols
+                    .iter()
+                    .all(|&(lc, _)| cells_equal(&left.columns[lc][lr], &left.columns[lc][r], 0.0));
+                eq.then_some(id)
+            } else {
+                None
+            }
+        });
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let id = next_id;
+                next_id += 1;
+                bucket.push((true, lr, id));
+                id
+            }
+        };
+        left_ids.push(id);
+    }
+
+    let mut right_ids = Vec::with_capacity(right.rows);
+    for rr in 0..right.rows {
+        let h = hash_row(right, rr, false);
+        let bucket = buckets.entry(h).or_default();
+        let found = bucket.iter().find_map(|&(is_l, r, id)| {
+            let eq = if is_l {
+                rows_equal_on(left, right, r, rr, shared_cols, 0.0)
+            } else {
+                shared_cols
+                    .iter()
+                    .all(|&(_, rc)| cells_equal(&right.columns[rc][r], &right.columns[rc][rr], 0.0))
+            };
+            eq.then_some(id)
+        });
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let id = next_id;
+                next_id += 1;
+                bucket.push((false, rr, id));
+                id
+            }
+        };
+        right_ids.push(id);
+    }
+
+    (left_ids, right_ids)
+}
+
+fn patience_anchors(
+    left_ids: &[u32],
+    right_ids: &[u32],
+    l_range: Range<usize>,
+    r_range: Range<usize>,
+) -> Vec<(usize, usize)> {
+    let mut left_pos: HashMap<u32, Option<usize>> = HashMap::new();
+    for li in l_range {
+        let id = left_ids[li];
+        left_pos
+            .entry(id)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(li));
+    }
+
+    let mut right_pos: HashMap<u32, Option<usize>> = HashMap::new();
+    for ri in r_range {
+        let id = right_ids[ri];
+        if matches!(left_pos.get(&id), Some(Some(_))) {
+            right_pos
+                .entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(ri));
+        }
+    }
+
+    let mut pairs: Vec<(usize, usize)> = right_pos
+        .into_iter()
+        .filter_map(|(id, r_opt)| {
+            let ri = r_opt?;
+            let li = (*left_pos.get(&id)?)?;
+            Some((li, ri))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    pairs.sort_unstable_by_key(|&(li, _)| li);
+
+    // Longest Increasing Subsequence on right index in O(K log K).
+    let k = pairs.len();
+    let mut tails: Vec<usize> = Vec::with_capacity(k);
+    let mut prev: Vec<Option<usize>> = vec![None; k];
+    for i in 0..k {
+        let r = pairs[i].1;
+        let pos = tails.partition_point(|&idx| pairs[idx].1 < r);
+        if pos > 0 {
+            prev[i] = Some(tails[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(i);
+        } else {
+            tails[pos] = i;
+        }
+    }
+
+    let mut anchors = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        anchors.push(pairs[idx]);
+        cur = prev[idx];
+    }
+    anchors.reverse();
+    anchors
+}
+
+fn myers_matches(
+    l_range: Range<usize>,
+    r_range: Range<usize>,
+    max_d: usize,
+    eq: &impl Fn(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let l0 = l_range.start;
+    let r0 = r_range.start;
+    let l_len = l_range.len();
+    let r_len = r_range.len();
+    if l_len == 0 || r_len == 0 {
+        return Vec::new();
+    }
+    let limit = max_d.min(l_len + r_len);
+    let offset = limit;
+    let mut v = vec![0usize; 2 * limit + 1];
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_d: Option<usize> = None;
+
+    'outer: for d in 0..=limit {
+        if d > 0 {
+            let prev_len = d - 1;
+            trace.push(v[offset - prev_len..=offset + prev_len].to_vec());
+        } else {
+            trace.push(Vec::new());
+        }
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let k_idx = (offset as isize + k) as usize;
+            let mut x = if d == 0 {
+                0
+            } else if k == -d_i || (k != d_i && v[k_idx - 1] < v[k_idx + 1]) {
+                v[k_idx + 1]
+            } else {
+                v[k_idx - 1] + 1
+            };
+            let mut y = (x as isize - k) as usize;
+            while x < l_len && y < r_len && eq(l0 + x, r0 + y) {
+                x += 1;
+                y += 1;
+            }
+            v[k_idx] = x;
+            if x >= l_len && y >= r_len {
+                found_d = Some(d);
+                break 'outer;
+            }
+            k += 2;
+        }
+    }
+
+    let Some(found_d) = found_d else {
+        return Vec::new();
+    };
+
+    let mut matches = Vec::new();
+    let mut x = l_len;
+    let mut y = r_len;
+    for d in (1..=found_d).rev() {
+        let v_prev = &trace[d];
+        let prev_center = (d - 1) as isize;
+        let d_i = d as isize;
+        let k = x as isize - y as isize;
+        let prev_k = if k == -d_i
+            || (k != d_i
+                && v_prev[(k - 1 + prev_center) as usize]
+                    < v_prev[(k + 1 + prev_center) as usize])
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = v_prev[(prev_k + prev_center) as usize];
+        let prev_y = (prev_x as isize - prev_k) as usize;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            matches.push((l0 + x, r0 + y));
+        }
+        x = prev_x;
+        y = prev_y;
+    }
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        matches.push((l0 + x, r0 + y));
+    }
+    matches.reverse();
+    matches
+}
+
+fn pair_unmatched_hunk(
+    left: &Dataset,
+    right: &Dataset,
+    shared_cols: &[(usize, usize)],
+    tolerance: f64,
+    l_range: Range<usize>,
+    r_range: Range<usize>,
+    out: &mut Vec<AlignedRow>,
+) {
+    let l0 = l_range.start;
+    let r0 = r_range.start;
+    let m = l_range.len();
+    let n = r_range.len();
+
+    if m == 0 {
+        for r in r_range {
+            out.push(AlignedRow {
+                left: None,
+                right: Some(r),
+                diff: RowDiff::RightOnly,
+            });
+        }
+        return;
+    }
+    if n == 0 {
+        for l in l_range {
+            out.push(AlignedRow {
+                left: Some(l),
+                right: None,
+                diff: RowDiff::LeftOnly,
+            });
+        }
+        return;
+    }
+    if m == n || m.saturating_mul(n) > 4096 {
+        let common = m.min(n);
+        for i in 0..common {
+            out.push(AlignedRow {
+                left: Some(l0 + i),
+                right: Some(r0 + i),
+                diff: RowDiff::Changed,
+            });
+        }
+        for i in common..m {
+            out.push(AlignedRow {
+                left: Some(l0 + i),
+                right: None,
+                diff: RowDiff::LeftOnly,
+            });
+        }
+        for j in common..n {
+            out.push(AlignedRow {
+                left: None,
+                right: Some(r0 + j),
+                diff: RowDiff::RightOnly,
+            });
+        }
+        return;
+    }
+
+    let neg_inf = i64::MIN / 4;
+    let cols = n + 1;
+    let mut dp = vec![neg_inf; (m + 1) * cols];
+    if m > n {
+        // Every right row pairs with one left row; m - n left rows become LeftOnly.
+        for i in 0..=m {
+            dp[i * cols + n] = 0;
+        }
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                if m - i < n - j {
+                    continue;
+                }
+                let sim = row_similarity_on(left, right, l0 + i, r0 + j, shared_cols, tolerance) as i64;
+                let pair_score = sim + dp[(i + 1) * cols + (j + 1)];
+                let skip_score = if m - (i + 1) >= n - j {
+                    dp[(i + 1) * cols + j]
+                } else {
+                    neg_inf
+                };
+                dp[i * cols + j] = pair_score.max(skip_score);
+            }
+        }
+        let mut i = 0;
+        let mut j = 0;
+        while i < m && j < n {
+            let sim = row_similarity_on(left, right, l0 + i, r0 + j, shared_cols, tolerance) as i64;
+            let pair_score = sim + dp[(i + 1) * cols + (j + 1)];
+            let skip_score = if m - (i + 1) >= n - j {
+                dp[(i + 1) * cols + j]
+            } else {
+                neg_inf
+            };
+            if pair_score >= skip_score {
+                out.push(AlignedRow {
+                    left: Some(l0 + i),
+                    right: Some(r0 + j),
+                    diff: RowDiff::Changed,
+                });
+                i += 1;
+                j += 1;
+            } else {
+                out.push(AlignedRow {
+                    left: Some(l0 + i),
+                    right: None,
+                    diff: RowDiff::LeftOnly,
+                });
+                i += 1;
+            }
+        }
+        while i < m {
+            out.push(AlignedRow {
+                left: Some(l0 + i),
+                right: None,
+                diff: RowDiff::LeftOnly,
+            });
+            i += 1;
+        }
+    } else {
+        // n > m: every left row pairs with one right row; n - m right rows become RightOnly.
+        for j in 0..=n {
+            dp[m * cols + j] = 0;
+        }
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                if n - j < m - i {
+                    continue;
+                }
+                let sim = row_similarity_on(left, right, l0 + i, r0 + j, shared_cols, tolerance) as i64;
+                let pair_score = sim + dp[(i + 1) * cols + (j + 1)];
+                let skip_score = if n - (j + 1) >= m - i {
+                    dp[i * cols + (j + 1)]
+                } else {
+                    neg_inf
+                };
+                dp[i * cols + j] = pair_score.max(skip_score);
+            }
+        }
+        let mut i = 0;
+        let mut j = 0;
+        while i < m && j < n {
+            let sim = row_similarity_on(left, right, l0 + i, r0 + j, shared_cols, tolerance) as i64;
+            let pair_score = sim + dp[(i + 1) * cols + (j + 1)];
+            let skip_score = if n - (j + 1) >= m - i {
+                dp[i * cols + (j + 1)]
+            } else {
+                neg_inf
+            };
+            if pair_score >= skip_score {
+                out.push(AlignedRow {
+                    left: Some(l0 + i),
+                    right: Some(r0 + j),
+                    diff: RowDiff::Changed,
+                });
+                i += 1;
+                j += 1;
+            } else {
+                out.push(AlignedRow {
+                    left: None,
+                    right: Some(r0 + j),
+                    diff: RowDiff::RightOnly,
+                });
+                j += 1;
+            }
+        }
+        while j < n {
+            out.push(AlignedRow {
+                left: None,
+                right: Some(r0 + j),
+                diff: RowDiff::RightOnly,
+            });
+            j += 1;
+        }
+    }
+}
+
+fn align_rows(
+    left: &Dataset,
+    right: &Dataset,
+    shared_cols: &[(usize, usize)],
+    tolerance: f64,
+) -> Vec<AlignedRow> {
+    if left.rows == 0 {
+        return (0..right.rows)
+            .map(|r| AlignedRow {
+                left: None,
+                right: Some(r),
+                diff: RowDiff::RightOnly,
+            })
+            .collect();
+    }
+    if right.rows == 0 {
+        return (0..left.rows)
+            .map(|l| AlignedRow {
+                left: Some(l),
+                right: None,
+                diff: RowDiff::LeftOnly,
+            })
+            .collect();
+    }
+    if shared_cols.is_empty() {
+        let common = left.rows.min(right.rows);
+        let mut out = Vec::with_capacity(left.rows.max(right.rows));
+        for i in 0..common {
+            out.push(AlignedRow {
+                left: Some(i),
+                right: Some(i),
+                diff: RowDiff::Same,
+            });
+        }
+        for l in common..left.rows {
+            out.push(AlignedRow {
+                left: Some(l),
+                right: None,
+                diff: RowDiff::LeftOnly,
+            });
+        }
+        for r in common..right.rows {
+            out.push(AlignedRow {
+                left: None,
+                right: Some(r),
+                diff: RowDiff::RightOnly,
+            });
+        }
+        return out;
+    }
+
+    let ids = (tolerance == 0.0).then(|| assign_canonical_row_ids(left, right, shared_cols));
+    let eq = |lr: usize, rr: usize| -> bool {
+        if let Some((left_ids, right_ids)) = &ids {
+            left_ids[lr] == right_ids[rr]
+        } else {
+            rows_equal_on(left, right, lr, rr, shared_cols, tolerance)
+        }
+    };
+
+    enum Work {
+        Range(Range<usize>, Range<usize>, bool),
+        Same(usize, usize),
+        Hunk(Range<usize>, Range<usize>),
+    }
+
+    let mut stack = vec![Work::Range(0..left.rows, 0..right.rows, true)];
+    let mut out = Vec::with_capacity(left.rows.max(right.rows));
+
+    while let Some(item) = stack.pop() {
+        match item {
+            Work::Same(lr, rr) => out.push(AlignedRow {
+                left: Some(lr),
+                right: Some(rr),
+                diff: RowDiff::Same,
+            }),
+            Work::Hunk(l_range, r_range) => {
+                pair_unmatched_hunk(left, right, shared_cols, tolerance, l_range, r_range, &mut out);
+            }
+            Work::Range(mut l_range, mut r_range, try_patience) => {
+                // Strip common prefix.
+                while l_range.start < l_range.end
+                    && r_range.start < r_range.end
+                    && eq(l_range.start, r_range.start)
+                {
+                    out.push(AlignedRow {
+                        left: Some(l_range.start),
+                        right: Some(r_range.start),
+                        diff: RowDiff::Same,
+                    });
+                    l_range.start += 1;
+                    r_range.start += 1;
+                }
+
+                // Strip common suffix (push onto stack in reverse so it emits after the middle).
+                let mut suffix_count = 0usize;
+                while l_range.start < l_range.end
+                    && r_range.start < r_range.end
+                    && eq(l_range.end - 1, r_range.end - 1)
+                {
+                    l_range.end -= 1;
+                    r_range.end -= 1;
+                    suffix_count += 1;
+                }
+                for offset in (0..suffix_count).rev() {
+                    stack.push(Work::Same(l_range.end + offset, r_range.end + offset));
+                }
+
+                if l_range.is_empty() || r_range.is_empty() {
+                    if !l_range.is_empty() || !r_range.is_empty() {
+                        stack.push(Work::Hunk(l_range, r_range));
+                    }
+                    continue;
+                }
+
+                if try_patience && let Some((left_ids, right_ids)) = &ids {
+                    let anchors = patience_anchors(left_ids, right_ids, l_range.clone(), r_range.clone());
+                    if !anchors.is_empty() {
+                        let mut l_end = l_range.end;
+                        let mut r_end = r_range.end;
+                        for &(al, ar) in anchors.iter().rev() {
+                            if al + 1 < l_end || ar + 1 < r_end {
+                                stack.push(Work::Range((al + 1)..l_end, (ar + 1)..r_end, true));
+                            }
+                            stack.push(Work::Same(al, ar));
+                            l_end = al;
+                            r_end = ar;
+                        }
+                        if l_range.start < l_end || r_range.start < r_end {
+                            stack.push(Work::Range(l_range.start..l_end, r_range.start..r_end, true));
+                        }
+                        continue;
+                    }
+                }
+
+                let max_d = if ids.is_some() { 1024 } else { 512 };
+                let matches = myers_matches(l_range.clone(), r_range.clone(), max_d, &eq);
+                if matches.is_empty() {
+                    stack.push(Work::Hunk(l_range, r_range));
+                } else {
+                    let mut l_end = l_range.end;
+                    let mut r_end = r_range.end;
+                    for &(ml, mr) in matches.iter().rev() {
+                        if ml + 1 < l_end || mr + 1 < r_end {
+                            stack.push(Work::Hunk((ml + 1)..l_end, (mr + 1)..r_end));
+                        }
+                        stack.push(Work::Same(ml, mr));
+                        l_end = ml;
+                        r_end = mr;
+                    }
+                    if l_range.start < l_end || r_range.start < r_end {
+                        stack.push(Work::Hunk(l_range.start..l_end, r_range.start..r_end));
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn parse_numeric_tolerance(raw: &str) -> Result<f64, &'static str> {
@@ -149,7 +802,8 @@ struct DiffData {
     right: Dataset,
     columns: Vec<AlignedColumn>,
     col_index_by_upper: HashMap<String, usize>,
-    row_diffs: Vec<RowDiff>,
+    hidden_columns: HashSet<String>,
+    aligned_rows: Vec<AlignedRow>,
     numeric_tolerance: f64,
     diff_count: usize,
     changed_cells: usize,
@@ -204,7 +858,8 @@ impl DiffData {
             right,
             columns,
             col_index_by_upper,
-            row_diffs: Vec::new(),
+            hidden_columns: HashSet::new(),
+            aligned_rows: Vec::new(),
             numeric_tolerance: tolerance.max(0.0),
             diff_count: 0,
             changed_cells: 0,
@@ -219,6 +874,54 @@ impl DiffData {
         data
     }
 
+    fn is_column_hidden(&self, col_idx: usize) -> bool {
+        self.columns
+            .get(col_idx)
+            .is_some_and(|c| self.hidden_columns.contains(&c.name.to_ascii_uppercase()))
+    }
+
+    fn is_upper_hidden(&self, upper: &str) -> bool {
+        self.hidden_columns.contains(upper)
+    }
+
+    fn hidden_column_count(&self) -> usize {
+        self.hidden_columns.len()
+    }
+
+    fn visible_column_count(&self) -> usize {
+        self.columns.len().saturating_sub(self.hidden_columns.len())
+    }
+
+    fn set_column_hidden(&mut self, upper: &str, hidden: bool) -> bool {
+        if !self.col_index_by_upper.contains_key(upper) {
+            return false;
+        }
+        let changed = if hidden {
+            self.hidden_columns.insert(upper.to_owned())
+        } else {
+            self.hidden_columns.remove(upper)
+        };
+        if changed {
+            self.recompute_diffs();
+        }
+        changed
+    }
+
+    fn set_hidden_columns(&mut self, mut hidden: HashSet<String>) {
+        hidden.retain(|upper| self.col_index_by_upper.contains_key(upper));
+        self.hidden_columns = hidden;
+        self.recompute_diffs();
+    }
+
+    fn show_all_columns(&mut self) -> bool {
+        if self.hidden_columns.is_empty() {
+            return false;
+        }
+        self.hidden_columns.clear();
+        self.recompute_diffs();
+        true
+    }
+
     fn set_tolerance(&mut self, tolerance: f64) {
         let tolerance = tolerance.max(0.0);
         if (self.numeric_tolerance - tolerance).abs() == 0.0 && self.numeric_tolerance.to_bits() == tolerance.to_bits() {
@@ -230,9 +933,33 @@ impl DiffData {
 
     fn recompute_diffs(&mut self) {
         let tolerance = self.numeric_tolerance;
-        let common_rows = self.left.rows.min(self.right.rows);
-        let total_rows = self.left.rows.max(self.right.rows);
-        let row_len_diff = self.left.rows.abs_diff(self.right.rows);
+        let shared_visible_cols: Vec<(usize, usize)> = self
+            .columns
+            .iter()
+            .filter_map(|column| {
+                if self.hidden_columns.contains(&column.name.to_ascii_uppercase()) {
+                    return None;
+                }
+                match (column.left, column.right) {
+                    (Some(lc), Some(rc)) => Some((lc, rc)),
+                    _ => None,
+                }
+            })
+            .collect();
+
+        self.aligned_rows = align_rows(&self.left, &self.right, &shared_visible_cols, tolerance);
+
+        let mut left_only_rows = 0;
+        let mut right_only_rows = 0;
+        let mut changed_rows = 0;
+        for row in &self.aligned_rows {
+            match row.diff {
+                RowDiff::LeftOnly => left_only_rows += 1,
+                RowDiff::RightOnly => right_only_rows += 1,
+                RowDiff::Changed => changed_rows += 1,
+                RowDiff::Same => {}
+            }
+        }
 
         let mut diff_count = 0;
         let mut changed_cells = 0;
@@ -241,15 +968,30 @@ impl DiffData {
         let mut changed_cols = 0;
 
         for column in &mut self.columns {
+            if self.hidden_columns.contains(&column.name.to_ascii_uppercase()) {
+                column.diff = ColumnDiff::Same;
+                column.changed_cells = 0;
+                continue;
+            }
             match (column.left, column.right) {
                 (Some(left_ix), Some(right_ix)) => {
                     let left_col = &self.left.columns[left_ix];
                     let right_col = &self.right.columns[right_ix];
-                    let changed_on_common = left_col
-                        .iter()
-                        .zip(right_col)
-                        .filter(|(lv, rv)| !cells_equal(lv, rv, tolerance))
-                        .count();
+                    let mut changed_on_common = 0;
+                    let mut one_sided_cells = 0;
+                    for aligned in &self.aligned_rows {
+                        match (aligned.left, aligned.right) {
+                            (Some(lr), Some(rr)) => {
+                                if !cells_equal(&left_col[lr], &right_col[rr], tolerance) {
+                                    changed_on_common += 1;
+                                }
+                            }
+                            (Some(_), None) | (None, Some(_)) => {
+                                one_sided_cells += 1;
+                            }
+                            (None, None) => {}
+                        }
+                    }
                     column.changed_cells = changed_on_common;
                     column.diff = if changed_on_common > 0 {
                         changed_cols += 1;
@@ -258,7 +1000,7 @@ impl DiffData {
                         ColumnDiff::Same
                     };
                     changed_cells += changed_on_common;
-                    diff_count += changed_on_common + row_len_diff;
+                    diff_count += changed_on_common + one_sided_cells;
                 }
                 (Some(_), None) => {
                     column.diff = ColumnDiff::LeftOnly;
@@ -279,43 +1021,6 @@ impl DiffData {
             }
         }
 
-        let mut left_only_rows = 0;
-        let mut right_only_rows = 0;
-        let mut changed_rows = 0;
-        let left = &self.left;
-        let right = &self.right;
-        let columns = &self.columns;
-        self.row_diffs = (0..total_rows)
-            .map(|row| {
-                if row >= right.rows {
-                    left_only_rows += 1;
-                    RowDiff::LeftOnly
-                } else if row >= left.rows {
-                    right_only_rows += 1;
-                    RowDiff::RightOnly
-                } else {
-                    debug_assert!(row < common_rows);
-                    let any_changed = columns.iter().any(|column| {
-                        matches!(
-                            (column.left, column.right),
-                            (Some(left_ix), Some(right_ix))
-                                if !cells_equal(
-                                    &left.columns[left_ix][row],
-                                    &right.columns[right_ix][row],
-                                    tolerance,
-                                )
-                        )
-                    });
-                    if any_changed {
-                        changed_rows += 1;
-                        RowDiff::Changed
-                    } else {
-                        RowDiff::Same
-                    }
-                }
-            })
-            .collect();
-
         self.diff_count = diff_count;
         self.changed_cells = changed_cells;
         self.left_only_rows = left_only_rows;
@@ -327,11 +1032,51 @@ impl DiffData {
     }
 
     fn rows(&self) -> usize {
-        self.left.rows.max(self.right.rows)
+        self.aligned_rows.len()
     }
 
     fn row_diff(&self, row: usize) -> RowDiff {
-        self.row_diffs.get(row).copied().unwrap_or(RowDiff::Same)
+        self.aligned_rows.get(row).map_or(RowDiff::Same, |r| r.diff)
+    }
+
+    fn row_gutter_label(&self, row: usize) -> String {
+        match self.aligned_rows.get(row) {
+            Some(AlignedRow { left: Some(l), right: Some(r), .. }) if l == r => (l + 1).to_string(),
+            Some(AlignedRow { left: Some(l), right: Some(r), .. }) => format!("{}/{}", l + 1, r + 1),
+            Some(AlignedRow { left: Some(l), right: None, .. }) => (l + 1).to_string(),
+            Some(AlignedRow { left: None, right: Some(r), .. }) => (r + 1).to_string(),
+            _ => (row + 1).to_string(),
+        }
+    }
+
+    fn row_side_gutter_label(&self, row: usize, pane: GridPane) -> Option<String> {
+        match pane {
+            GridPane::Unified => Some(self.row_gutter_label(row)),
+            GridPane::SplitLeft => self
+                .aligned_rows
+                .get(row)
+                .and_then(|r| r.left)
+                .map(|l| (l + 1).to_string()),
+            GridPane::SplitRight => self
+                .aligned_rows
+                .get(row)
+                .and_then(|r| r.right)
+                .map(|r| (r + 1).to_string()),
+        }
+    }
+
+    fn row_detail_label(&self, row: usize) -> String {
+        match self.aligned_rows.get(row) {
+            Some(AlignedRow { left: Some(l), right: Some(r), .. }) if l == r => {
+                format!("第 {} 行", l + 1)
+            }
+            Some(AlignedRow { left: Some(l), right: Some(r), .. }) => {
+                format!("左第 {} 行 / 右第 {} 行", l + 1, r + 1)
+            }
+            Some(AlignedRow { left: Some(l), right: None, .. }) => format!("左第 {} 行", l + 1),
+            Some(AlignedRow { left: None, right: Some(r), .. }) => format!("右第 {} 行", r + 1),
+            _ => format!("第 {} 行", row + 1),
+        }
     }
 
     fn row_status_label(&self, row: usize) -> &'static str {
@@ -419,10 +1164,19 @@ impl DiffData {
     }
 
     fn cells(&self, row: usize, column: usize) -> (Option<&Cell>, Option<&Cell>) {
+        let Some(aligned) = self.aligned_rows.get(row) else {
+            return (None, None);
+        };
         let column = &self.columns[column];
         (
-            column.left.and_then(|index| self.left.columns[index].get(row)),
-            column.right.and_then(|index| self.right.columns[index].get(row)),
+            column
+                .left
+                .zip(aligned.left)
+                .and_then(|(col_ix, row_ix)| self.left.columns[col_ix].get(row_ix)),
+            column
+                .right
+                .zip(aligned.right)
+                .and_then(|(col_ix, row_ix)| self.right.columns[col_ix].get(row_ix)),
         )
     }
 
@@ -1384,52 +2138,126 @@ fn escape_tsv_field(value: &str) -> Cow<'_, str> {
 }
 
 type FilterOpenHandler = Rc<dyn Fn(FilterKey, Point<Pixels>, &mut Window, &mut GpuiApp)>;
-type CellMenuOpenHandler = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut GpuiApp)>;
+type CellMenuOpenHandler = Rc<dyn Fn(GridPane, Point<Pixels>, &mut Window, &mut GpuiApp)>;
+type HideColumnHandler = Rc<dyn Fn(String, &mut Window, &mut GpuiApp)>;
 
-struct Grid {
+struct GridCore {
     data: DiffData,
     visible_rows: Vec<usize>,
+    visible_cols: Vec<usize>,
     filters: HashMap<FilterKey, FilterState>,
     open_filter_key: Option<FilterKey>,
-    on_open_filter: FilterOpenHandler,
     selection: CellSelection,
-    synced_table_events: usize,
-    on_open_cell_menu: CellMenuOpenHandler,
 }
 
-impl Grid {
-    fn new(
-        data: DiffData,
-        on_open_filter: FilterOpenHandler,
-        on_open_cell_menu: CellMenuOpenHandler,
-    ) -> Self {
+impl GridCore {
+    fn new(data: DiffData) -> Self {
         let visible_rows = (0..data.rows()).collect();
+        let visible_cols = (0..data.columns.len())
+            .filter(|&i| !data.is_column_hidden(i))
+            .collect();
         Self {
             data,
             visible_rows,
+            visible_cols,
             filters: HashMap::new(),
             open_filter_key: None,
-            on_open_filter,
             selection: CellSelection::default(),
-            synced_table_events: 0,
-            on_open_cell_menu,
         }
     }
 
-    fn on_table_select_cell(&mut self, view_row: usize, data_col: usize) {
-        if self.synced_table_events > 0 {
-            self.synced_table_events -= 1;
-        } else {
-            self.selection.select_single(view_row, data_col);
-        }
+    fn source_col(&self, view_col: usize) -> Option<usize> {
+        self.visible_cols.get(view_col).copied()
     }
 
-    fn on_table_clear_selection(&mut self) {
-        if self.synced_table_events > 0 {
-            self.synced_table_events -= 1;
-        } else {
+    fn rebuild_visible_cols(&mut self) {
+        self.visible_cols = (0..self.data.columns.len())
+            .filter(|&i| !self.data.is_column_hidden(i))
+            .collect();
+    }
+
+    fn set_column_hidden(&mut self, upper: &str, hidden: bool) -> bool {
+        if !self.data.set_column_hidden(upper, hidden) {
+            return false;
+        }
+        if hidden {
+            self.filters.remove(&FilterKey::Column(upper.to_owned()));
+        }
+        self.selection.clear();
+        self.rebuild_visible_cols();
+        self.rebuild_view();
+        true
+    }
+
+    fn set_columns_hidden_batch(&mut self, uppers: &[String], hidden: bool) -> bool {
+        let mut changed = false;
+        for upper in uppers {
+            if !self.data.col_index_by_upper.contains_key(upper) {
+                continue;
+            }
+            let updated = if hidden {
+                self.data.hidden_columns.insert(upper.clone())
+            } else {
+                self.data.hidden_columns.remove(upper)
+            };
+            if updated {
+                changed = true;
+                if hidden {
+                    self.filters.remove(&FilterKey::Column(upper.clone()));
+                }
+            }
+        }
+        if changed {
+            self.data.recompute_diffs();
             self.selection.clear();
+            self.rebuild_visible_cols();
+            self.rebuild_view();
         }
+        changed
+    }
+
+    fn hide_selected_columns(&mut self) -> usize {
+        let (_, sel_cols) = self
+            .selection
+            .selected_indices(self.visible_rows.len(), self.visible_cols.len());
+        let uppers: Vec<String> = sel_cols
+            .into_iter()
+            .filter_map(|vc| {
+                let sc = self.source_col(vc)?;
+                Some(self.data.columns[sc].name.to_ascii_uppercase())
+            })
+            .collect();
+        let mut hidden_count = 0;
+        for upper in uppers {
+            if self.data.hidden_columns.insert(upper.clone()) {
+                self.filters.remove(&FilterKey::Column(upper));
+                hidden_count += 1;
+            }
+        }
+        if hidden_count > 0 {
+            self.data.recompute_diffs();
+            self.selection.clear();
+            self.rebuild_visible_cols();
+            self.rebuild_view();
+        }
+        hidden_count
+    }
+
+    fn show_all_columns(&mut self) -> bool {
+        if !self.data.show_all_columns() {
+            return false;
+        }
+        self.selection.clear();
+        self.rebuild_visible_cols();
+        self.rebuild_view();
+        true
+    }
+
+    fn selected_column_count(&self) -> usize {
+        self.selection
+            .selected_indices(self.visible_rows.len(), self.visible_cols.len())
+            .1
+            .len()
     }
 
     fn cell_copy_value(&self, source_row: usize, data_col: usize, mode: CopyMode) -> String {
@@ -1452,22 +2280,25 @@ impl Grid {
 
     fn copy_selected_text(&self, mode: CopyMode, include_headers: bool) -> Option<(String, usize)> {
         let (sel_rows, sel_cols) =
-            self.selection.selected_indices(self.visible_rows.len(), self.data.columns.len());
+            self.selection.selected_indices(self.visible_rows.len(), self.visible_cols.len());
         if sel_rows.is_empty() || sel_cols.is_empty() {
             return None;
         }
         if !include_headers && sel_rows.len() == 1 && sel_cols.len() == 1 {
             let source_row = self.source_row(sel_rows[0])?;
-            return Some((self.cell_copy_value(source_row, sel_cols[0], mode), 1));
+            let source_col = self.source_col(sel_cols[0])?;
+            return Some((self.cell_copy_value(source_row, source_col, mode), 1));
         }
 
         let mut out = String::new();
         if include_headers {
-            for (i, &data_col) in sel_cols.iter().enumerate() {
+            for (i, &view_col) in sel_cols.iter().enumerate() {
                 if i > 0 {
                     out.push('\t');
                 }
-                out.push_str(&escape_tsv_field(&self.data.columns[data_col].name));
+                if let Some(source_col) = self.source_col(view_col) {
+                    out.push_str(&escape_tsv_field(&self.data.columns[source_col].name));
+                }
             }
             out.push('\n');
         }
@@ -1480,12 +2311,14 @@ impl Grid {
             let Some(source_row) = self.source_row(view_row) else {
                 continue;
             };
-            for (col_pos, &data_col) in sel_cols.iter().enumerate() {
+            for (col_pos, &view_col) in sel_cols.iter().enumerate() {
                 if col_pos > 0 {
                     out.push('\t');
                 }
-                if self.selection.is_selected(view_row, data_col) {
-                    let value = self.cell_copy_value(source_row, data_col, mode);
+                if self.selection.is_selected(view_row, view_col)
+                    && let Some(source_col) = self.source_col(view_col)
+                {
+                    let value = self.cell_copy_value(source_row, source_col, mode);
                     out.push_str(&escape_tsv_field(&value));
                     copied_cells += 1;
                 }
@@ -1496,18 +2329,21 @@ impl Grid {
 
     fn selection_has_sides(&self) -> (bool, bool) {
         let (sel_rows, sel_cols) =
-            self.selection.selected_indices(self.visible_rows.len(), self.data.columns.len());
+            self.selection.selected_indices(self.visible_rows.len(), self.visible_cols.len());
         let mut has_left = false;
         let mut has_right = false;
         for &view_row in &sel_rows {
             let Some(source_row) = self.source_row(view_row) else {
                 continue;
             };
-            for &data_col in &sel_cols {
-                if !self.selection.is_selected(view_row, data_col) {
+            for &view_col in &sel_cols {
+                if !self.selection.is_selected(view_row, view_col) {
                     continue;
                 }
-                let (left, right) = self.data.cells(source_row, data_col);
+                let Some(source_col) = self.source_col(view_col) else {
+                    continue;
+                };
+                let (left, right) = self.data.cells(source_row, source_col);
                 has_left |= left.is_some();
                 has_right |= right.is_some();
                 if has_left && has_right {
@@ -1559,7 +2395,7 @@ impl Grid {
         self.visible_rows = (0..self.data.rows())
             .filter(|&row| self.row_passes(row, None))
             .collect();
-        self.selection.clamp(self.visible_rows.len(), self.data.columns.len());
+        self.selection.clamp(self.visible_rows.len(), self.visible_cols.len());
     }
 
     fn filter_options(&self, key: &FilterKey) -> Vec<FilterOption> {
@@ -1641,13 +2477,71 @@ impl Grid {
         self.rebuild_view();
     }
 
-    fn replace_data(&mut self, data: DiffData) {
+    fn replace_data(&mut self, mut data: DiffData) {
+        let prev_hidden = std::mem::take(&mut self.data.hidden_columns);
+        data.set_hidden_columns(prev_hidden);
         self.data = data;
         self.filters.retain(|key, _| match key {
             FilterKey::RowStatus => true,
-            FilterKey::Column(upper) => self.data.col_index_by_upper.contains_key(upper),
+            FilterKey::Column(upper) => {
+                self.data.col_index_by_upper.contains_key(upper)
+                    && !self.data.is_upper_hidden(upper)
+            }
         });
+        self.rebuild_visible_cols();
         self.rebuild_view();
+    }
+}
+
+struct Grid {
+    core: Rc<RefCell<GridCore>>,
+    pane: GridPane,
+    synced_table_events: usize,
+    table_focus_cell: Option<(usize, usize)>,
+    on_open_filter: FilterOpenHandler,
+    on_open_cell_menu: CellMenuOpenHandler,
+    on_hide_column: HideColumnHandler,
+}
+
+impl Grid {
+    fn new(
+        core: Rc<RefCell<GridCore>>,
+        pane: GridPane,
+        on_open_filter: FilterOpenHandler,
+        on_open_cell_menu: CellMenuOpenHandler,
+        on_hide_column: HideColumnHandler,
+    ) -> Self {
+        Self {
+            core,
+            pane,
+            synced_table_events: 0,
+            table_focus_cell: None,
+            on_open_filter,
+            on_open_cell_menu,
+            on_hide_column,
+        }
+    }
+
+    fn on_table_select_cell(&mut self, view_row: usize, data_col: usize) -> bool {
+        self.table_focus_cell = Some((view_row, data_col));
+        if self.synced_table_events > 0 {
+            self.synced_table_events -= 1;
+            true
+        } else {
+            self.core.borrow_mut().selection.select_single(view_row, data_col);
+            false
+        }
+    }
+
+    fn on_table_clear_selection(&mut self) -> bool {
+        self.table_focus_cell = None;
+        if self.synced_table_events > 0 {
+            self.synced_table_events -= 1;
+            true
+        } else {
+            self.core.borrow_mut().selection.clear();
+            false
+        }
     }
 }
 
@@ -1696,17 +2590,48 @@ fn filter_trigger_button(
     btn
 }
 
+fn hide_column_button(
+    col_ix: usize,
+    upper: String,
+    colors: &gpuicn::UiColors,
+    on_hide: HideColumnHandler,
+) -> impl IntoElement {
+    let icon_color = colors.muted_foreground.opacity(0.72);
+    let hover_bg = colors.accent;
+    div()
+        .id(("col-hide-btn", col_ix))
+        .flex_shrink_0()
+        .w(px(20.))
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_hide(upper.clone(), window, cx);
+        })
+        .child(svg().path("icons/lucide/eye-off.svg").size(px(12.)).text_color(icon_color))
+}
+
 fn sync_table_focus_from_selection(
     table: &mut TableState<Grid>,
     cx: &mut Context<TableState<Grid>>,
 ) {
-    let rows = table.delegate().visible_rows.len();
-    let cols = table.delegate().data.columns.len();
-    let focus_selected = table
-        .delegate()
-        .selection
-        .focus
-        .filter(|&(vr, dc)| vr < rows && dc < cols && table.delegate().selection.is_selected(vr, dc));
+    let focus_selected = {
+        let core = table.delegate().core.borrow();
+        let rows = core.visible_rows.len();
+        let cols = core.visible_cols.len();
+        core.selection
+            .focus
+            .filter(|&(vr, dc)| vr < rows && dc < cols && core.selection.is_selected(vr, dc))
+    };
+    table.delegate_mut().table_focus_cell = focus_selected;
     table.delegate_mut().synced_table_events += 1;
     if let Some((vr, dc)) = focus_selected {
         table.set_selected_cell(vr, dc + 1, cx);
@@ -1715,31 +2640,51 @@ fn sync_table_focus_from_selection(
     }
 }
 
+fn clear_table_focus_only(table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
+    if table.selected_cell().is_some() || table.delegate().table_focus_cell.is_some() {
+        table.delegate_mut().table_focus_cell = None;
+        table.delegate_mut().synced_table_events += 1;
+        table.clear_selection(cx);
+    } else {
+        cx.notify();
+    }
+}
+
 impl TableDelegate for Grid {
     fn columns_count(&self, _: &GpuiApp) -> usize {
-        self.data.columns.len() + 1
+        self.core.borrow().visible_cols.len() + 1
     }
 
     fn rows_count(&self, _: &GpuiApp) -> usize {
-        self.visible_rows.len()
+        self.core.borrow().visible_rows.len()
     }
 
     fn column(&self, col: usize, _: &GpuiApp) -> Column {
         if col == 0 {
+            let width = match self.pane {
+                GridPane::Unified => px(108.),
+                GridPane::SplitLeft | GridPane::SplitRight => px(74.),
+            };
             return Column::new("row-number", "行号")
-                .width(px(92.))
+                .width(width)
                 .p_0()
                 .fixed_left()
                 .selectable(false);
         }
-        let column = &self.data.columns[col - 1];
+        let core = self.core.borrow();
+        let source_col = core.visible_cols[col - 1];
+        let column = &core.data.columns[source_col];
         let label = match (column.left, column.right) {
             (None, Some(_)) => format!("{}（仅右）", column.name),
             (Some(_), None) => format!("{}（仅左）", column.name),
             _ => column.name.clone(),
         };
-        Column::new(format!("sas-column-{col}"), label)
-            .width(px(220.))
+        let width = match self.pane {
+            GridPane::Unified => px(220.),
+            GridPane::SplitLeft | GridPane::SplitRight => px(180.),
+        };
+        Column::new(format!("sas-column-{source_col}"), label)
+            .width(width)
             .resizable(true)
             .p_0()
     }
@@ -1748,12 +2693,21 @@ impl TableDelegate for Grid {
         if col == 0 {
             return None;
         }
-        let palette = DiffPalette::from_theme(UiTheme::read(cx));
-        match self.data.columns[col - 1].diff {
-            ColumnDiff::LeftOnly => Some(palette.removed_bg.into()),
-            ColumnDiff::RightOnly => Some(palette.added_bg.into()),
-            ColumnDiff::Changed => Some(palette.changed_bg.into()),
-            ColumnDiff::Same => None,
+        let theme = UiTheme::read(cx);
+        let palette = DiffPalette::from_theme(theme);
+        let core = self.core.borrow();
+        let source_col = core.visible_cols[col - 1];
+        match (self.pane, core.data.columns[source_col].diff) {
+            (GridPane::Unified, ColumnDiff::LeftOnly)
+            | (GridPane::SplitLeft, ColumnDiff::LeftOnly) => Some(palette.removed_bg.into()),
+            (GridPane::Unified, ColumnDiff::RightOnly)
+            | (GridPane::SplitRight, ColumnDiff::RightOnly) => Some(palette.added_bg.into()),
+            (GridPane::SplitLeft, ColumnDiff::RightOnly)
+            | (GridPane::SplitRight, ColumnDiff::LeftOnly) => {
+                Some(theme.colors.muted.opacity(0.55).into())
+            }
+            (_, ColumnDiff::Changed) => Some(palette.changed_bg.into()),
+            (_, ColumnDiff::Same) => None,
         }
     }
 
@@ -1767,11 +2721,14 @@ impl TableDelegate for Grid {
         let colors = &theme.colors;
         let palette = DiffPalette::from_theme(theme);
         let on_open = self.on_open_filter.clone();
+        let pane = self.pane;
 
         if col == 0 {
             let key = FilterKey::RowStatus;
-            let filtered = self.is_filtered(&key);
-            let open = self.open_filter_key.as_ref() == Some(&key);
+            let (filtered, open) = {
+                let core = self.core.borrow();
+                (core.is_filtered(&key), core.open_filter_key.as_ref() == Some(&key))
+            };
             return div()
                 .size_full()
                 .flex()
@@ -1794,9 +2751,12 @@ impl TableDelegate for Grid {
                             cx.listener(|table, _, window, cx| {
                                 cx.stop_propagation();
                                 window.focus(&table.focus_handle(cx), cx);
-                                let rows = table.delegate().visible_rows.len();
-                                let cols = table.delegate().data.columns.len();
-                                table.delegate_mut().selection.select_all(rows, cols);
+                                {
+                                    let mut core = table.delegate().core.borrow_mut();
+                                    let rows = core.visible_rows.len();
+                                    let cols = core.visible_cols.len();
+                                    core.selection.select_all(rows, cols);
+                                }
                                 sync_table_focus_from_selection(table, cx);
                             }),
                         )
@@ -1806,40 +2766,72 @@ impl TableDelegate for Grid {
                 .into_any_element();
         }
 
-        let column = &self.data.columns[col - 1];
-        let key = FilterKey::Column(column.name.to_ascii_uppercase());
-        let filtered = self.is_filtered(&key);
-        let open = self.open_filter_key.as_ref() == Some(&key);
+        let (source_col, col_name, col_diff, changed_cells, upper, key, filtered, open) = {
+            let core = self.core.borrow();
+            let source_col = core.visible_cols[col - 1];
+            let column = &core.data.columns[source_col];
+            let upper = column.name.to_ascii_uppercase();
+            let key = FilterKey::Column(upper.clone());
+            let filtered = core.is_filtered(&key);
+            let open = core.open_filter_key.as_ref() == Some(&key);
+            (
+                source_col,
+                column.name.clone(),
+                column.diff,
+                column.changed_cells,
+                upper,
+                key,
+                filtered,
+                open,
+            )
+        };
+        let hide_btn = hide_column_button(source_col, upper, colors, self.on_hide_column.clone());
         let filter_btn = filter_trigger_button(col, key, filtered, open, colors, on_open);
         let row = div()
             .size_full()
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(4.))
             .pl(px(8.))
             .pr(px(4.))
             .min_w_0();
-        match column.diff {
-            ColumnDiff::LeftOnly => row
+        match (pane, col_diff) {
+            (GridPane::SplitLeft, ColumnDiff::RightOnly) => row
+                .child(div().flex_1().min_w_0().truncate().text_color(colors.muted_foreground).child(col_name))
+                .child(diff_pill("仅右", colors.muted, colors.muted_foreground))
+                .child(hide_btn)
+                .child(filter_btn)
+                .into_any_element(),
+            (GridPane::SplitRight, ColumnDiff::LeftOnly) => row
+                .child(div().flex_1().min_w_0().truncate().text_color(colors.muted_foreground).child(col_name))
+                .child(diff_pill("仅左", colors.muted, colors.muted_foreground))
+                .child(hide_btn)
+                .child(filter_btn)
+                .into_any_element(),
+            (_, ColumnDiff::LeftOnly) => row
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.removed_bar).child("-"))
-                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.removed_fg).child(column.name.clone()))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.removed_fg).child(col_name))
                 .child(diff_pill("仅左", palette.removed_emphasis_bg, palette.removed_fg))
+                .child(hide_btn)
                 .child(filter_btn)
                 .into_any_element(),
-            ColumnDiff::RightOnly => row
+            (_, ColumnDiff::RightOnly) => row
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.added_bar).child("+"))
-                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.added_fg).child(column.name.clone()))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.added_fg).child(col_name))
                 .child(diff_pill("仅右", palette.added_emphasis_bg, palette.added_fg))
+                .child(hide_btn)
                 .child(filter_btn)
                 .into_any_element(),
-            ColumnDiff::Changed => row
+            (_, ColumnDiff::Changed) => row
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.changed_bar).child("~"))
-                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.changed_fg).child(column.name.clone()))
-                .child(diff_pill(column.changed_cells.to_string(), palette.changed_row_bg, palette.changed_fg))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(palette.changed_fg).child(col_name))
+                .child(diff_pill(changed_cells.to_string(), palette.changed_row_bg, palette.changed_fg))
+                .child(hide_btn)
                 .child(filter_btn)
                 .into_any_element(),
-            ColumnDiff::Same => row
-                .child(div().flex_1().min_w_0().truncate().child(column.name.clone()))
+            (_, ColumnDiff::Same) => row
+                .child(div().flex_1().min_w_0().truncate().child(col_name))
+                .child(hide_btn)
                 .child(filter_btn)
                 .into_any_element(),
         }
@@ -1851,16 +2843,24 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let palette = DiffPalette::from_theme(UiTheme::read(cx));
+        let theme = UiTheme::read(cx);
+        let palette = DiffPalette::from_theme(theme);
+        let muted_bg = theme.colors.muted.opacity(0.35);
         let tr = div().id(("row", view_row));
-        let Some(row) = self.source_row(view_row) else {
-            return tr;
+        let row_diff = {
+            let core = self.core.borrow();
+            let Some(row) = core.source_row(view_row) else {
+                return tr;
+            };
+            core.data.row_diff(row)
         };
-        match self.data.row_diff(row) {
-            RowDiff::LeftOnly => tr.bg(palette.removed_row_bg),
-            RowDiff::RightOnly => tr.bg(palette.added_row_bg),
-            RowDiff::Changed => tr.bg(palette.changed_row_bg),
-            RowDiff::Same => tr,
+        match (self.pane, row_diff) {
+            (GridPane::SplitLeft, RowDiff::RightOnly)
+            | (GridPane::SplitRight, RowDiff::LeftOnly) => tr.bg(muted_bg),
+            (_, RowDiff::LeftOnly) => tr.bg(palette.removed_row_bg),
+            (_, RowDiff::RightOnly) => tr.bg(palette.added_row_bg),
+            (_, RowDiff::Changed) => tr.bg(palette.changed_row_bg),
+            (_, RowDiff::Same) => tr,
         }
     }
 
@@ -1871,21 +2871,36 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(row) = self.source_row(view_row) else {
-            return div().into_any_element();
-        };
         let theme = UiTheme::read(cx);
         let colors = &theme.colors;
         let palette = DiffPalette::from_theme(theme);
-
-        let data_cols = self.data.columns.len();
         let is_dark = theme.mode == ThemeMode::Dark;
+        let pane = self.pane;
 
         if col == 0 {
-            let line_no = (row + 1).to_string();
-            let row_selected = self.selection.row_has_selection(view_row, data_cols);
-            let base = match self.data.row_diff(row) {
-                RowDiff::LeftOnly => div()
+            let (row_diff, side_label, row_selected) = {
+                let core = self.core.borrow();
+                let Some(row) = core.source_row(view_row) else {
+                    return div().into_any_element();
+                };
+                let data_cols = core.visible_cols.len();
+                (
+                    core.data.row_diff(row),
+                    core.data.row_side_gutter_label(row, pane),
+                    core.selection.row_has_selection(view_row, data_cols),
+                )
+            };
+            let base = match (pane, row_diff, side_label) {
+                (GridPane::SplitLeft, _, None) | (GridPane::SplitRight, _, None) => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .pl(px(11.))
+                    .pr(px(8.))
+                    .bg(colors.muted.opacity(0.45))
+                    .text_color(colors.muted_foreground.opacity(0.6))
+                    .child("·"),
+                (_, RowDiff::LeftOnly, Some(line_no)) => div()
                     .size_full()
                     .flex()
                     .items_center()
@@ -1897,7 +2912,7 @@ impl TableDelegate for Grid {
                     .text_color(palette.removed_fg)
                     .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).child("-"))
                     .child(line_no),
-                RowDiff::RightOnly => div()
+                (_, RowDiff::RightOnly, Some(line_no)) => div()
                     .size_full()
                     .flex()
                     .items_center()
@@ -1909,7 +2924,7 @@ impl TableDelegate for Grid {
                     .text_color(palette.added_fg)
                     .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).child("+"))
                     .child(line_no),
-                RowDiff::Changed => div()
+                (_, RowDiff::Changed, Some(line_no)) => div()
                     .size_full()
                     .flex()
                     .items_center()
@@ -1921,7 +2936,7 @@ impl TableDelegate for Grid {
                     .text_color(palette.changed_fg)
                     .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).child("~"))
                     .child(line_no),
-                RowDiff::Same => div()
+                (_, RowDiff::Same, Some(line_no)) => div()
                     .size_full()
                     .flex()
                     .items_center()
@@ -1929,6 +2944,7 @@ impl TableDelegate for Grid {
                     .pr(px(8.))
                     .text_color(colors.muted_foreground)
                     .child(line_no),
+                (_, _, None) => div().size_full(),
             };
             return base
                 .relative()
@@ -1946,25 +2962,33 @@ impl TableDelegate for Grid {
                     cx.listener(move |table, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         window.focus(&table.focus_handle(cx), cx);
-                        let cols = table.delegate().data.columns.len();
-                        table.delegate_mut().selection.click_row(
-                            view_row,
-                            cols,
-                            event.modifiers.shift,
-                            event.modifiers.control || event.modifiers.platform,
-                        );
+                        {
+                            let mut core = table.delegate().core.borrow_mut();
+                            let cols = core.visible_cols.len();
+                            core.selection.click_row(
+                                view_row,
+                                cols,
+                                event.modifiers.shift,
+                                event.modifiers.control || event.modifiers.platform,
+                            );
+                        }
                         sync_table_focus_from_selection(table, cx);
                     }),
                 )
                 .on_mouse_move(cx.listener(move |table, event: &MouseMoveEvent, _, cx| {
-                    if table.delegate().selection.drag_mode == DragMode::Rows {
+                    let is_row_drag = table.delegate().core.borrow().selection.drag_mode == DragMode::Rows;
+                    if is_row_drag {
                         if event.dragging() {
-                            let cols = table.delegate().data.columns.len();
-                            if table.delegate_mut().selection.drag_to_row(view_row, cols) {
+                            let moved = {
+                                let mut core = table.delegate().core.borrow_mut();
+                                let cols = core.visible_cols.len();
+                                core.selection.drag_to_row(view_row, cols)
+                            };
+                            if moved {
                                 sync_table_focus_from_selection(table, cx);
                             }
                         } else {
-                            table.delegate_mut().selection.end_drag();
+                            table.delegate().core.borrow_mut().selection.end_drag();
                         }
                     }
                 }))
@@ -1972,30 +2996,44 @@ impl TableDelegate for Grid {
         }
 
         let data_col = col - 1;
-        let is_selected = self.selection.is_selected(view_row, data_col);
-        let is_focus = self.selection.focus == Some((view_row, data_col)) && is_selected;
-        let (top_edge, bottom_edge, left_edge, right_edge) = if is_selected {
-            (
-                view_row == 0 || !self.selection.is_selected(view_row - 1, data_col),
-                view_row + 1 >= self.visible_rows.len()
-                    || !self.selection.is_selected(view_row + 1, data_col),
-                data_col == 0 || !self.selection.is_selected(view_row, data_col - 1),
-                data_col + 1 >= data_cols || !self.selection.is_selected(view_row, data_col + 1),
-            )
-        } else {
-            (false, false, false, false)
+        let (is_selected, edges, left, right, cell_diff) = {
+            let core = self.core.borrow();
+            let Some(row) = core.source_row(view_row) else {
+                return div().into_any_element();
+            };
+            let Some(source_col) = core.source_col(data_col) else {
+                return div().into_any_element();
+            };
+            let data_cols = core.visible_cols.len();
+            let is_selected = core.selection.is_selected(view_row, data_col);
+            let edges = if is_selected {
+                (
+                    view_row == 0 || !core.selection.is_selected(view_row - 1, data_col),
+                    view_row + 1 >= core.visible_rows.len()
+                        || !core.selection.is_selected(view_row + 1, data_col),
+                    data_col == 0 || !core.selection.is_selected(view_row, data_col - 1),
+                    data_col + 1 >= data_cols
+                        || !core.selection.is_selected(view_row, data_col + 1),
+                )
+            } else {
+                (false, false, false, false)
+            };
+            let (left, right) = core.data.formatted_pair(row, source_col);
+            let cell_diff = core.data.cell_diff(row, source_col);
+            (is_selected, edges, left, right, cell_diff)
         };
+        let (top_edge, bottom_edge, left_edge, right_edge) = edges;
+        let is_focus = self.table_focus_cell == Some((view_row, data_col)) && is_selected;
 
-        let (left, right) = self.data.formatted_pair(row, data_col);
-        let cell_div = match self.data.cell_diff(row, data_col) {
-            CellDiff::Same => div()
+        let cell_div = match (pane, cell_diff) {
+            (GridPane::Unified, CellDiff::Same) => div()
                 .size_full()
                 .flex()
                 .items_center()
                 .px(px(8.))
                 .overflow_hidden()
                 .child(div().w_full().truncate().child(left.unwrap_or_default())),
-            CellDiff::LeftOnly => div()
+            (GridPane::Unified, CellDiff::LeftOnly) => div()
                 .size_full()
                 .flex()
                 .items_center()
@@ -2005,7 +3043,7 @@ impl TableDelegate for Grid {
                 .bg(palette.removed_bg)
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.removed_bar).child("-"))
                 .child(div().flex_1().min_w_0().truncate().text_color(palette.removed_fg).child(left.unwrap_or_default())),
-            CellDiff::RightOnly => div()
+            (GridPane::Unified, CellDiff::RightOnly) => div()
                 .size_full()
                 .flex()
                 .items_center()
@@ -2015,7 +3053,7 @@ impl TableDelegate for Grid {
                 .bg(palette.added_bg)
                 .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.added_bar).child("+"))
                 .child(div().flex_1().min_w_0().truncate().text_color(palette.added_fg).child(right.unwrap_or_default())),
-            CellDiff::Changed => div()
+            (GridPane::Unified, CellDiff::Changed) => div()
                 .size_full()
                 .flex()
                 .items_center()
@@ -2054,6 +3092,46 @@ impl TableDelegate for Grid {
                         .truncate()
                         .child(format!("+ {}", right.unwrap_or_default())),
                 ),
+            (GridPane::SplitLeft, CellDiff::Same) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .overflow_hidden()
+                .child(div().w_full().truncate().child(left.unwrap_or_default())),
+            (GridPane::SplitLeft, CellDiff::LeftOnly | CellDiff::Changed) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .overflow_hidden()
+                .bg(palette.removed_bg)
+                .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.removed_bar).child("-"))
+                .child(div().flex_1().min_w_0().truncate().text_color(palette.removed_fg).child(left.unwrap_or_default())),
+            (GridPane::SplitLeft, CellDiff::RightOnly) => div()
+                .size_full()
+                .bg(colors.muted.opacity(0.30)),
+            (GridPane::SplitRight, CellDiff::Same) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .overflow_hidden()
+                .child(div().w_full().truncate().child(right.unwrap_or_default())),
+            (GridPane::SplitRight, CellDiff::RightOnly | CellDiff::Changed) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .overflow_hidden()
+                .bg(palette.added_bg)
+                .child(div().flex_shrink_0().font_weight(FontWeight::BOLD).text_color(palette.added_bar).child("+"))
+                .child(div().flex_1().min_w_0().truncate().text_color(palette.added_fg).child(right.unwrap_or_default())),
+            (GridPane::SplitRight, CellDiff::LeftOnly) => div()
+                .size_full()
+                .bg(colors.muted.opacity(0.30)),
         };
 
         cell_div
@@ -2076,7 +3154,7 @@ impl TableDelegate for Grid {
                 cx.listener(move |table, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&table.focus_handle(cx), cx);
-                    table.delegate_mut().selection.click_cell(
+                    table.delegate().core.borrow_mut().selection.click_cell(
                         view_row,
                         data_col,
                         event.modifiers.shift,
@@ -2086,13 +3164,20 @@ impl TableDelegate for Grid {
                 }),
             )
             .on_mouse_move(cx.listener(move |table, event: &MouseMoveEvent, _, cx| {
-                if table.delegate().selection.drag_mode == DragMode::Cells {
+                let is_cell_drag = table.delegate().core.borrow().selection.drag_mode == DragMode::Cells;
+                if is_cell_drag {
                     if event.dragging() {
-                        if table.delegate_mut().selection.drag_to_cell(view_row, data_col) {
+                        let moved = table
+                            .delegate()
+                            .core
+                            .borrow_mut()
+                            .selection
+                            .drag_to_cell(view_row, data_col);
+                        if moved {
                             sync_table_focus_from_selection(table, cx);
                         }
                     } else {
-                        table.delegate_mut().selection.end_drag();
+                        table.delegate().core.borrow_mut().selection.end_drag();
                     }
                 }
             }))
@@ -2101,34 +3186,43 @@ impl TableDelegate for Grid {
                 cx.listener(move |table, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&table.focus_handle(cx), cx);
-                    if !table.delegate().selection.is_selected(view_row, data_col) {
-                        table.delegate_mut().selection.select_single(view_row, data_col);
+                    let need_select = !table.delegate().core.borrow().selection.is_selected(view_row, data_col);
+                    if need_select {
+                        table
+                            .delegate()
+                            .core
+                            .borrow_mut()
+                            .selection
+                            .select_single(view_row, data_col);
                         sync_table_focus_from_selection(table, cx);
                     }
                     let open_menu = table.delegate().on_open_cell_menu.clone();
-                    open_menu(event.position, window, cx);
+                    let pane = table.delegate().pane;
+                    open_menu(pane, event.position, window, cx);
                 }),
             )
             .into_any_element()
     }
 
     fn cell_label(&self, view_row: usize, col: usize, _: &GpuiApp) -> Option<SharedString> {
-        let row = self.source_row(view_row)?;
-        Some(
-            if col == 0 {
-                (row + 1).to_string()
-            } else {
-                self.cell_copy_value(row, col - 1, CopyMode::Display)
-            }
-            .into(),
-        )
+        let core = self.core.borrow();
+        let row = core.source_row(view_row)?;
+        if col == 0 {
+            core.data.row_side_gutter_label(row, self.pane).map(Into::into)
+        } else {
+            let source_col = core.source_col(col - 1)?;
+            Some(core.cell_copy_value(row, source_col, self.pane.default_copy_mode()).into())
+        }
     }
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
-        let message = if self.data.rows() > 0 && self.active_filter_count() > 0 {
-            "当前筛选条件无匹配数据行"
-        } else {
-            "两个数据集均无数据行"
+        let message = {
+            let core = self.core.borrow();
+            if core.data.rows() > 0 && core.active_filter_count() > 0 {
+                "当前筛选条件无匹配数据行"
+            } else {
+                "两个数据集均无数据行"
+            }
         };
         div().size_full().flex().items_center().justify_center()
             .text_color(UiTheme::read(cx).colors.muted_foreground).child(message)
@@ -2718,23 +3812,109 @@ fn update_banner(
     Some(content.into_any_element())
 }
 
+struct GridViews {
+    core: Rc<RefCell<GridCore>>,
+    unified: Entity<TableState<Grid>>,
+    split_left: Entity<TableState<Grid>>,
+    split_right: Entity<TableState<Grid>>,
+    _subs: [Subscription; 3],
+}
+
+impl GridViews {
+    fn refresh_all(&self, cx: &mut GpuiApp) {
+        self.unified.update(cx, |t, cx| t.refresh(cx));
+        self.split_left.update(cx, |t, cx| t.refresh(cx));
+        self.split_right.update(cx, |t, cx| t.refresh(cx));
+    }
+
+    fn notify_all(&self, cx: &mut GpuiApp) {
+        self.unified.update(cx, |_, cx| cx.notify());
+        self.split_left.update(cx, |_, cx| cx.notify());
+        self.split_right.update(cx, |_, cx| cx.notify());
+    }
+
+    fn sync_focus_for(&self, mode: DiffViewMode, active_pane: GridPane, cx: &mut GpuiApp) {
+        match mode {
+            DiffViewMode::Unified => {
+                self.unified.update(cx, sync_table_focus_from_selection);
+            }
+            DiffViewMode::Split => {
+                let (active, peer) = if active_pane == GridPane::SplitRight {
+                    (&self.split_right, &self.split_left)
+                } else {
+                    (&self.split_left, &self.split_right)
+                };
+                active.update(cx, sync_table_focus_from_selection);
+                peer.update(cx, clear_table_focus_only);
+            }
+        }
+    }
+
+    fn active_table(&self, mode: DiffViewMode, active_pane: GridPane) -> &Entity<TableState<Grid>> {
+        match mode {
+            DiffViewMode::Unified => &self.unified,
+            DiffViewMode::Split => {
+                if active_pane == GridPane::SplitRight {
+                    &self.split_right
+                } else {
+                    &self.split_left
+                }
+            }
+        }
+    }
+
+    fn focused_pane(&self, mode: DiffViewMode, window: &Window, cx: &GpuiApp) -> Option<GridPane> {
+        match mode {
+            DiffViewMode::Unified => self
+                .unified
+                .focus_handle(cx)
+                .is_focused(window)
+                .then_some(GridPane::Unified),
+            DiffViewMode::Split => {
+                if self.split_left.focus_handle(cx).is_focused(window) {
+                    Some(GridPane::SplitLeft)
+                } else if self.split_right.focus_handle(cx).is_focused(window) {
+                    Some(GridPane::SplitRight)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 struct CellContextMenu {
+    pane: GridPane,
     anchor: Point<Pixels>,
     count: usize,
+    selected_cols: usize,
     has_left: bool,
     has_right: bool,
+}
+
+struct ColumnChooserPopup {
+    anchor: Point<Pixels>,
+    search: String,
+    search_input: Entity<InputState>,
+    scroll_handle: ScrollHandle,
 }
 
 struct App {
     sides: [FileSide; 2],
     _file_events: [Subscription; 2],
+    _file_focus_events: [Subscription; 2],
     _theme_subscription: Subscription,
     _watch_task: Task<()>,
-    grid: Option<Entity<TableState<Grid>>>,
-    grid_events: Option<Subscription>,
+    grids: Option<GridViews>,
+    view_mode: DiffViewMode,
+    active_pane: GridPane,
+    split_scroll_v: Pixels,
+    split_scroll_h: Pixels,
     selected_cell: Option<(usize, usize)>,
     detail_hex_mode: bool,
     cell_menu: Option<CellContextMenu>,
+    column_chooser: Option<ColumnChooserPopup>,
+    column_chooser_sub: Option<Subscription>,
     copy_feedback: Option<(u64, String)>,
     copy_feedback_gen: u64,
     filter_popup: Option<FilterPopup>,
@@ -2764,10 +3944,39 @@ impl App {
             select: cx.new(|cx| SelectState::new([], window, cx)),
         });
         let file_events = std::array::from_fn(|i| cx.subscribe_in(
-            &sides[i].select, window, |this, _, _: &SelectEvent, window, cx| {
-                this.start_compare(window, cx);
+            &sides[i].select, window, |this, _, event: &SelectEvent, window, cx| {
+                if matches!(event, SelectEvent::Change(Some(_))) {
+                    window.blur(cx);
+                }
+                let next = (
+                    this.sides[0].selected(cx).cloned(),
+                    this.sides[1].selected(cx).cloned(),
+                );
+                if next != this.compared_paths
+                    || (this.grids.is_none() && (next.0.is_some() || next.1.is_some()))
+                {
+                    this.start_compare(window, cx);
+                }
             },
         ));
+        let file_focus_events = std::array::from_fn(|i| {
+            let input = sides[i].select.read(cx).input().clone();
+            cx.subscribe_in(&input, window, move |_, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Focus) {
+                    cx.defer_in(window, move |this, window, cx| {
+                        if !this.sides[i].files.is_empty()
+                            && this.sides[i].select.focus_handle(cx).is_focused(window)
+                            && !this.sides[i].select.read(cx).is_open()
+                        {
+                            this.sides[i]
+                                .select
+                                .focus_handle(cx)
+                                .dispatch_action(&SelectDown, window, cx);
+                        }
+                    });
+                }
+            })
+        });
         let tolerance_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("精确 (如 0.000001)"));
         let _tolerance_sub = cx.subscribe_in(
@@ -2788,13 +3997,19 @@ impl App {
         Self {
             sides,
             _file_events: file_events,
+            _file_focus_events: file_focus_events,
             _theme_subscription,
             _watch_task,
-            grid: None,
-            grid_events: None,
+            grids: None,
+            view_mode: DiffViewMode::Unified,
+            active_pane: GridPane::Unified,
+            split_scroll_v: px(0.),
+            split_scroll_h: px(0.),
             selected_cell: None,
             detail_hex_mode: false,
             cell_menu: None,
+            column_chooser: None,
+            column_chooser_sub: None,
             copy_feedback: None,
             copy_feedback_gen: 0,
             filter_popup: None,
@@ -2824,11 +4039,9 @@ impl App {
                     if self.filter_popup.is_some() {
                         self.close_filter_popup(cx);
                     }
-                    if let Some(grid) = self.grid.clone() {
-                        grid.update(cx, |table, cx| {
-                            table.delegate_mut().set_tolerance(tolerance);
-                            table.refresh(cx);
-                        });
+                    if let Some(grids) = &self.grids {
+                        grids.core.borrow_mut().set_tolerance(tolerance);
+                        grids.refresh_all(cx);
                         self.revalidate_selected_cell(cx);
                     }
                 }
@@ -2849,11 +4062,9 @@ impl App {
             if self.filter_popup.is_some() {
                 self.close_filter_popup(cx);
             }
-            if let Some(grid) = self.grid.clone() {
-                grid.update(cx, |table, cx| {
-                    table.delegate_mut().set_tolerance(0.0);
-                    table.refresh(cx);
-                });
+            if let Some(grids) = &self.grids {
+                grids.core.borrow_mut().set_tolerance(0.0);
+                grids.refresh_all(cx);
                 self.revalidate_selected_cell(cx);
             }
         }
@@ -3016,33 +4227,283 @@ impl App {
     }
 
     fn clear_grid(&mut self) {
-        self.grid_events = None;
-        self.grid = None;
+        self.grids = None;
+        self.split_scroll_v = px(0.);
+        self.split_scroll_h = px(0.);
         self.selected_cell = None;
         self.cell_menu = None;
+        self.column_chooser = None;
+        self.column_chooser_sub = None;
         self.filter_popup = None;
         self.filter_sub = None;
     }
 
-    fn open_cell_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+    fn set_view_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
+        if self.view_mode == mode {
+            return;
+        }
+        let saved_scroll = self.grids.as_ref().map(|grids| {
+            let source = grids.active_table(self.view_mode, self.active_pane);
+            let v = source.read(cx).vertical_scroll_handle.0.borrow().base_handle.offset().y;
+            let h = source.read(cx).horizontal_scroll_handle.offset().x;
+            (v, h)
+        });
+        self.view_mode = mode;
+        self.active_pane = match mode {
+            DiffViewMode::Unified => GridPane::Unified,
+            DiffViewMode::Split => GridPane::SplitLeft,
+        };
+        self.cell_menu = None;
+        if let Some(grids) = &self.grids {
+            if let Some((v, h)) = saved_scroll {
+                self.split_scroll_v = v;
+                self.split_scroll_h = h;
+                match mode {
+                    DiffViewMode::Unified => {
+                        grids.unified.update(cx, |table, _| {
+                            let vb = table.vertical_scroll_handle.0.borrow().base_handle.clone();
+                            let vx = vb.offset().x;
+                            vb.set_offset(point(vx, v));
+                            let hy = table.horizontal_scroll_handle.offset().y;
+                            table.horizontal_scroll_handle.set_offset(point(h, hy));
+                        });
+                    }
+                    DiffViewMode::Split => {
+                        for table_entity in [&grids.split_left, &grids.split_right] {
+                            table_entity.update(cx, |table, _| {
+                                let vb = table.vertical_scroll_handle.0.borrow().base_handle.clone();
+                                let vx = vb.offset().x;
+                                vb.set_offset(point(vx, v));
+                                let hy = table.horizontal_scroll_handle.offset().y;
+                                table.horizontal_scroll_handle.set_offset(point(h, hy));
+                            });
+                        }
+                    }
+                }
+            }
+            grids.sync_focus_for(mode, self.active_pane, cx);
+            grids.refresh_all(cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_split_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.view_mode != DiffViewMode::Split {
+            return;
+        }
+        let Some(grids) = &self.grids else { return };
+        let (left_v, left_h, right_v, right_h) = {
+            let l = grids.split_left.read(cx);
+            let r = grids.split_right.read(cx);
+            (
+                l.vertical_scroll_handle.0.borrow().base_handle.offset().y,
+                l.horizontal_scroll_handle.offset().x,
+                r.vertical_scroll_handle.0.borrow().base_handle.offset().y,
+                r.horizontal_scroll_handle.offset().x,
+            )
+        };
+        if left_v != self.split_scroll_v && right_v == self.split_scroll_v {
+            grids.split_right.update(cx, |table, cx| {
+                let vb = table.vertical_scroll_handle.0.borrow().base_handle.clone();
+                let x = vb.offset().x;
+                vb.set_offset(point(x, left_v));
+                cx.notify();
+            });
+            self.split_scroll_v = left_v;
+        } else if right_v != self.split_scroll_v && left_v == self.split_scroll_v {
+            grids.split_left.update(cx, |table, cx| {
+                let vb = table.vertical_scroll_handle.0.borrow().base_handle.clone();
+                let x = vb.offset().x;
+                vb.set_offset(point(x, right_v));
+                cx.notify();
+            });
+            self.split_scroll_v = right_v;
+        } else if left_v != right_v {
+            grids.split_right.update(cx, |table, cx| {
+                let vb = table.vertical_scroll_handle.0.borrow().base_handle.clone();
+                let x = vb.offset().x;
+                vb.set_offset(point(x, left_v));
+                cx.notify();
+            });
+            self.split_scroll_v = left_v;
+        } else {
+            self.split_scroll_v = left_v;
+        }
+
+        if left_h != self.split_scroll_h && right_h == self.split_scroll_h {
+            grids.split_right.update(cx, |table, cx| {
+                let y = table.horizontal_scroll_handle.offset().y;
+                table.horizontal_scroll_handle.set_offset(point(left_h, y));
+                cx.notify();
+            });
+            self.split_scroll_h = left_h;
+        } else if right_h != self.split_scroll_h && left_h == self.split_scroll_h {
+            grids.split_left.update(cx, |table, cx| {
+                let y = table.horizontal_scroll_handle.offset().y;
+                table.horizontal_scroll_handle.set_offset(point(right_h, y));
+                cx.notify();
+            });
+            self.split_scroll_h = right_h;
+        } else if left_h != right_h {
+            grids.split_right.update(cx, |table, cx| {
+                let y = table.horizontal_scroll_handle.offset().y;
+                table.horizontal_scroll_handle.set_offset(point(left_h, y));
+                cx.notify();
+            });
+            self.split_scroll_h = left_h;
+        } else {
+            self.split_scroll_h = left_h;
+        }
+    }
+
+    fn toggle_column_chooser(
+        &mut self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.column_chooser.is_some() {
+            self.close_column_chooser(cx);
+            return;
+        }
         if self.filter_popup.is_some() {
             self.close_filter_popup(cx);
         }
-        let Some(grid) = &self.grid else { return };
-        let (count, has_left, has_right) = {
-            let delegate = grid.read(cx).delegate();
-            let count = delegate
+        self.cell_menu = None;
+        if self.grids.is_none() {
+            return;
+        }
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名…"));
+        let sub = cx.subscribe_in(&search_input, window, |this, entity, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(popup) = &mut this.column_chooser {
+                    popup.search = entity.read(cx).value().to_string();
+                    popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+                }
+                cx.notify();
+            }
+        });
+        self.column_chooser = Some(ColumnChooserPopup {
+            anchor,
+            search: String::new(),
+            search_input: search_input.clone(),
+            scroll_handle: ScrollHandle::new(),
+        });
+        self.column_chooser_sub = Some(sub);
+        search_input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_column_chooser(&mut self, cx: &mut Context<Self>) {
+        if self.column_chooser.take().is_some() {
+            self.column_chooser_sub = None;
+            cx.notify();
+        }
+    }
+
+    fn set_column_hidden(&mut self, upper: &str, hidden: bool, cx: &mut Context<Self>) {
+        let Some(grids) = &self.grids else { return };
+        let changed = grids.core.borrow_mut().set_column_hidden(upper, hidden);
+        if changed {
+            grids.refresh_all(cx);
+            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+            if hidden
+                && self
+                    .filter_popup
+                    .as_ref()
+                    .is_some_and(|p| matches!(&p.key, FilterKey::Column(col) if col == upper))
+            {
+                self.close_filter_popup(cx);
+            }
+            self.revalidate_selected_cell(cx);
+            cx.notify();
+        }
+    }
+
+    fn hide_selected_columns(&mut self, cx: &mut Context<Self>) {
+        let Some(grids) = &self.grids else { return };
+        let hidden_count = grids.core.borrow_mut().hide_selected_columns();
+        self.cell_menu = None;
+        if hidden_count > 0 {
+            grids.refresh_all(cx);
+            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+            self.revalidate_selected_cell(cx);
+        }
+        cx.notify();
+    }
+
+    fn show_all_columns(&mut self, cx: &mut Context<Self>) {
+        let Some(grids) = &self.grids else { return };
+        let changed = grids.core.borrow_mut().show_all_columns();
+        if changed {
+            grids.refresh_all(cx);
+            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+            self.revalidate_selected_cell(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_all_chooser_columns(&mut self, cx: &mut Context<Self>) {
+        let Some(grids) = &self.grids else { return };
+        let needle = self
+            .column_chooser
+            .as_ref()
+            .map(|p| p.search.trim().to_lowercase())
+            .unwrap_or_default();
+        let (matching, all_visible) = {
+            let core = grids.core.borrow();
+            let matching: Vec<String> = core
+                .data
+                .columns
+                .iter()
+                .filter(|col| needle.is_empty() || col.name.to_lowercase().contains(&needle))
+                .map(|col| col.name.to_ascii_uppercase())
+                .collect();
+            let all_visible =
+                !matching.is_empty() && matching.iter().all(|u| !core.data.is_upper_hidden(u));
+            (matching, all_visible)
+        };
+        if matching.is_empty() {
+            return;
+        }
+        let changed = grids
+            .core
+            .borrow_mut()
+            .set_columns_hidden_batch(&matching, all_visible);
+        if changed {
+            grids.refresh_all(cx);
+            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+            self.revalidate_selected_cell(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_cell_menu(&mut self, pane: GridPane, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.filter_popup.is_some() {
+            self.close_filter_popup(cx);
+        }
+        if self.column_chooser.is_some() {
+            self.close_column_chooser(cx);
+        }
+        self.active_pane = pane;
+        let Some(grids) = &self.grids else { return };
+        let (count, selected_cols, has_left, has_right) = {
+            let core = grids.core.borrow();
+            let count = core
                 .selection
-                .selected_count(delegate.visible_rows.len(), delegate.data.columns.len());
-            let (has_left, has_right) = delegate.selection_has_sides();
-            (count, has_left, has_right)
+                .selected_count(core.visible_rows.len(), core.visible_cols.len());
+            let selected_cols = core.selected_column_count();
+            let (has_left, has_right) = core.selection_has_sides();
+            (count, selected_cols, has_left, has_right)
         };
         if count == 0 {
             return;
         }
         self.cell_menu = Some(CellContextMenu {
+            pane,
             anchor,
             count,
+            selected_cols,
             has_left,
             has_right,
         });
@@ -3055,13 +4516,19 @@ impl App {
         }
     }
 
-    fn end_cell_drag(&mut self, cx: &mut Context<Self>) {
-        if let Some(grid) = &self.grid {
-            grid.update(cx, |table, _| {
-                if table.delegate().selection.drag_mode != DragMode::None {
-                    table.delegate_mut().selection.end_drag();
-                }
-            });
+    fn end_cell_drag(&mut self, _cx: &mut Context<Self>) {
+        if let Some(grids) = &self.grids {
+            let mut core = grids.core.borrow_mut();
+            if core.selection.drag_mode != DragMode::None {
+                core.selection.end_drag();
+            }
+        }
+    }
+
+    fn default_copy_mode(&self) -> CopyMode {
+        match self.view_mode {
+            DiffViewMode::Unified => CopyMode::Display,
+            DiffViewMode::Split => self.active_pane.default_copy_mode(),
         }
     }
 
@@ -3072,8 +4539,8 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(grid) = &self.grid else { return };
-        let result = grid.read(cx).delegate().copy_selected_text(mode, include_headers);
+        let Some(grids) = &self.grids else { return };
+        let result = grids.core.borrow().copy_selected_text(mode, include_headers);
         let Some((text, count)) = result else { return };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.cell_menu = None;
@@ -3094,30 +4561,32 @@ impl App {
     }
 
     fn select_all_cells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(grid) = self.grid.clone() else { return };
-        let focus_cell = grid.update(cx, |table, cx| {
-            let rows = table.delegate().visible_rows.len();
-            let cols = table.delegate().data.columns.len();
-            table.delegate_mut().selection.select_all(rows, cols);
-            sync_table_focus_from_selection(table, cx);
-            window.focus(&table.focus_handle(cx), cx);
-            table
-                .delegate()
-                .selection
-                .focus
-                .and_then(|(vr, dc)| table.delegate().source_row(vr).map(|r| (r, dc)))
-        });
+        let Some(grids) = &self.grids else { return };
+        let focus_cell = {
+            let mut core = grids.core.borrow_mut();
+            let rows = core.visible_rows.len();
+            let cols = core.visible_cols.len();
+            core.selection.select_all(rows, cols);
+            core.selection.focus.and_then(|(vr, vc)| {
+                let sr = core.source_row(vr)?;
+                let sc = core.source_col(vc)?;
+                Some((sr, sc))
+            })
+        };
+        grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+        let focus_handle = grids
+            .active_table(self.view_mode, self.active_pane)
+            .focus_handle(cx);
+        window.focus(&focus_handle, cx);
         self.selected_cell = focus_cell;
         self.cell_menu = None;
         cx.notify();
     }
 
     fn clear_cell_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(grid) = self.grid.clone() {
-            grid.update(cx, |table, cx| {
-                table.delegate_mut().selection.clear();
-                sync_table_focus_from_selection(table, cx);
-            });
+        if let Some(grids) = &self.grids {
+            grids.core.borrow_mut().selection.clear();
+            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
         }
         self.selected_cell = None;
         self.cell_menu = None;
@@ -3125,20 +4594,20 @@ impl App {
     }
 
     fn extend_selection_by_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        let Some(grid) = self.grid.clone() else {
+        let Some(grids) = &self.grids else {
             return false;
         };
-        let moved = grid.update(cx, |table, cx| {
-            let rows = table.delegate().visible_rows.len();
-            let cols = table.delegate().data.columns.len();
+        let moved = {
+            let mut core = grids.core.borrow_mut();
+            let rows = core.visible_rows.len();
+            let cols = core.visible_cols.len();
             if rows == 0 || cols == 0 {
-                return None;
+                return false;
             }
-            let (r, c) = table
-                .delegate()
+            let (r, c) = core
                 .selection
                 .focus
-                .or(table.delegate().selection.anchor)
+                .or(core.selection.anchor)
                 .unwrap_or((0, 0));
             let r = r.min(rows - 1);
             let c = c.min(cols - 1);
@@ -3152,16 +4621,32 @@ impl App {
                 "end" => (r, cols - 1),
                 "pageup" => (r.saturating_sub(page_step), c),
                 "pagedown" => ((r + page_step).min(rows - 1), c),
-                _ => return None,
+                _ => return false,
             };
-            table.delegate_mut().selection.extend_focus(nr, nc);
-            sync_table_focus_from_selection(table, cx);
-            table.scroll_to_row(nr, cx);
-            table.scroll_to_col(nc + 1, cx);
-            table.delegate().source_row(nr).map(|sr| (sr, nc))
-        });
-        if let Some(cell) = moved {
-            self.selected_cell = Some(cell);
+            core.selection.extend_focus(nr, nc);
+            core.source_row(nr)
+                .zip(core.source_col(nc))
+                .map(|(sr, sc)| (nr, nc, sr, sc))
+        };
+        if let Some((nr, nc, sr, sc)) = moved {
+            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+            match self.view_mode {
+                DiffViewMode::Unified => {
+                    grids.unified.update(cx, |table, cx| {
+                        table.scroll_to_row(nr, cx);
+                        table.scroll_to_col(nc + 1, cx);
+                    });
+                }
+                DiffViewMode::Split => {
+                    for entity in [&grids.split_left, &grids.split_right] {
+                        entity.update(cx, |table, cx| {
+                            table.scroll_to_row(nr, cx);
+                            table.scroll_to_col(nc + 1, cx);
+                        });
+                    }
+                }
+            }
+            self.selected_cell = Some((sr, sc));
             cx.notify();
             true
         } else {
@@ -3182,34 +4667,59 @@ impl App {
                 cx.stop_propagation();
                 return;
             }
+            if self.column_chooser.is_some() {
+                self.close_column_chooser(cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.filter_popup.is_some() {
                 self.close_filter_popup(cx);
                 cx.stop_propagation();
                 return;
             }
+            if self.sides[0].select.focus_handle(cx).is_focused(window)
+                || self.sides[1].select.focus_handle(cx).is_focused(window)
+            {
+                window.blur(cx);
+                cx.stop_propagation();
+                return;
+            }
         }
-        if self.filter_popup.is_some() || self.tolerance_input.focus_handle(cx).is_focused(window) {
+        if self.filter_popup.is_some()
+            || self.column_chooser.is_some()
+            || self.tolerance_input.focus_handle(cx).is_focused(window)
+            || self.sides[0].select.focus_handle(cx).is_focused(window)
+            || self.sides[1].select.focus_handle(cx).is_focused(window)
+        {
             return;
         }
-        let Some(grid) = self.grid.clone() else {
+        let Some((has_sel, focused_pane)) = self.grids.as_ref().map(|grids| {
+            let has_sel = {
+                let core = grids.core.borrow();
+                core.selection
+                    .has_selection(core.visible_rows.len(), core.visible_cols.len())
+            };
+            let focused_pane = grids.focused_pane(self.view_mode, window, cx);
+            (has_sel, focused_pane)
+        }) else {
             return;
         };
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
         if ctrl && !alt && key.eq_ignore_ascii_case("c") {
-            let has_sel = {
-                let d = grid.read(cx).delegate();
-                d.selection.has_selection(d.visible_rows.len(), d.data.columns.len())
-            };
             if has_sel {
-                self.copy_selection(CopyMode::Display, shift, window, cx);
+                let mode = focused_pane
+                    .map(GridPane::default_copy_mode)
+                    .unwrap_or_else(|| self.default_copy_mode());
+                self.copy_selection(mode, shift, window, cx);
                 cx.stop_propagation();
                 window.prevent_default();
             }
             return;
         }
-        if grid.focus_handle(cx).is_focused(window) {
+        if let Some(pane) = focused_pane {
+            self.active_pane = pane;
             if ctrl && !alt && !shift && key.eq_ignore_ascii_case("a") {
                 self.select_all_cells(window, cx);
                 cx.stop_propagation();
@@ -3229,24 +4739,26 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.cell_menu = None;
+        self.column_chooser = None;
+        self.column_chooser_sub = None;
         if self.filter_popup.as_ref().is_some_and(|p| p.key == key) {
             self.close_filter_popup(cx);
             return;
         }
-        let Some(grid) = self.grid.clone() else { return };
+        let Some(grids) = &self.grids else { return };
         let (title, options, checked) = {
-            let delegate = grid.read(cx).delegate();
+            let core = grids.core.borrow();
             let title = match &key {
                 FilterKey::RowStatus => "行号 / 行状态".to_owned(),
-                FilterKey::Column(upper) => delegate
+                FilterKey::Column(upper) => core
                     .data
                     .col_index_by_upper
                     .get(upper)
-                    .map(|&idx| delegate.data.columns[idx].name.clone())
+                    .map(|&idx| core.data.columns[idx].name.clone())
                     .unwrap_or_else(|| upper.clone()),
             };
-            let options = delegate.filter_options(&key);
-            let checked = match delegate.filters.get(&key).filter(|f| f.active()) {
+            let options = core.filter_options(&key);
+            let checked = match core.filters.get(&key).filter(|f| f.active()) {
                 Some(filter) => options
                     .iter()
                     .filter(|opt| filter.values.contains(&opt.key))
@@ -3285,10 +4797,8 @@ impl App {
             scroll_handle: ScrollHandle::new(),
         });
         self.filter_sub = Some(sub);
-        grid.update(cx, |table, cx| {
-            table.delegate_mut().open_filter_key = Some(key_for_grid);
-            cx.notify();
-        });
+        grids.core.borrow_mut().open_filter_key = Some(key_for_grid);
+        grids.notify_all(cx);
         search_input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
@@ -3296,11 +4806,9 @@ impl App {
     fn close_filter_popup(&mut self, cx: &mut Context<Self>) {
         self.filter_popup = None;
         self.filter_sub = None;
-        if let Some(grid) = &self.grid {
-            grid.update(cx, |table, cx| {
-                table.delegate_mut().open_filter_key = None;
-                cx.notify();
-            });
+        if let Some(grids) = &self.grids {
+            grids.core.borrow_mut().open_filter_key = None;
+            grids.notify_all(cx);
         }
         cx.notify();
     }
@@ -3319,13 +4827,13 @@ impl App {
             .collect();
         let total = popup.options.len();
         let key = popup.key;
-        if let Some(grid) = &self.grid {
-            grid.update(cx, |table, cx| {
-                let delegate = table.delegate_mut();
-                delegate.open_filter_key = None;
-                delegate.apply_filter(key, selected, total, had_search);
-                table.refresh(cx);
-            });
+        if let Some(grids) = &self.grids {
+            {
+                let mut core = grids.core.borrow_mut();
+                core.open_filter_key = None;
+                core.apply_filter(key, selected, total, had_search);
+            }
+            grids.refresh_all(cx);
             self.revalidate_selected_cell(cx);
         }
         cx.notify();
@@ -3335,13 +4843,13 @@ impl App {
         let Some(popup) = self.filter_popup.take() else { return };
         self.filter_sub = None;
         self.cell_menu = None;
-        if let Some(grid) = &self.grid {
-            grid.update(cx, |table, cx| {
-                let delegate = table.delegate_mut();
-                delegate.open_filter_key = None;
-                delegate.clear_filter(&popup.key);
-                table.refresh(cx);
-            });
+        if let Some(grids) = &self.grids {
+            {
+                let mut core = grids.core.borrow_mut();
+                core.open_filter_key = None;
+                core.clear_filter(&popup.key);
+            }
+            grids.refresh_all(cx);
         }
         cx.notify();
     }
@@ -3350,13 +4858,13 @@ impl App {
         self.filter_popup = None;
         self.filter_sub = None;
         self.cell_menu = None;
-        if let Some(grid) = &self.grid {
-            grid.update(cx, |table, cx| {
-                let delegate = table.delegate_mut();
-                delegate.open_filter_key = None;
-                delegate.clear_all_filters();
-                table.refresh(cx);
-            });
+        if let Some(grids) = &self.grids {
+            {
+                let mut core = grids.core.borrow_mut();
+                core.open_filter_key = None;
+                core.clear_all_filters();
+            }
+            grids.refresh_all(cx);
         }
         cx.notify();
     }
@@ -3403,11 +4911,13 @@ impl App {
         cx.notify();
     }
 
-    fn revalidate_selected_cell(&mut self, cx: &GpuiApp) {
+    fn revalidate_selected_cell(&mut self, _cx: &GpuiApp) {
         let Some((row, col)) = self.selected_cell else { return };
-        let keep = self.grid.as_ref().is_some_and(|grid| {
-            let delegate = grid.read(cx).delegate();
-            col < delegate.data.columns.len() && delegate.visible_rows.binary_search(&row).is_ok()
+        let keep = self.grids.as_ref().is_some_and(|grids| {
+            let core = grids.core.borrow();
+            col < core.data.columns.len()
+                && !core.data.is_column_hidden(col)
+                && core.visible_rows.binary_search(&row).is_ok()
         });
         if !keep {
             self.selected_cell = None;
@@ -3537,18 +5047,18 @@ impl App {
                         if data.numeric_tolerance.to_bits() != this.numeric_tolerance.to_bits() {
                             data.set_tolerance(this.numeric_tolerance);
                         }
-                        if same_paths && let Some(grid) = this.grid.clone() {
-                            grid.update(cx, |table, cx| {
-                                table.delegate_mut().replace_data(data);
-                                table.refresh(cx);
-                            });
+                        if same_paths && let Some(grids) = &this.grids {
+                            grids.core.borrow_mut().replace_data(data);
+                            grids.refresh_all(cx);
                             this.revalidate_selected_cell(cx);
                             let close_popup = this.filter_popup.as_ref().is_some_and(|popup| {
                                 match &popup.key {
                                     FilterKey::RowStatus => false,
-                                    FilterKey::Column(upper) => {
-                                        !grid.read(cx).delegate().data.col_index_by_upper.contains_key(upper)
-                                    }
+                                    FilterKey::Column(upper) => this.grids.as_ref().is_some_and(|g| {
+                                        let core = g.core.borrow();
+                                        !core.data.col_index_by_upper.contains_key(upper)
+                                            || core.data.is_upper_hidden(upper)
+                                    }),
                                 }
                             });
                             if close_popup {
@@ -3562,79 +5072,158 @@ impl App {
                                 });
                             });
                             let menu_handle = cx.entity().downgrade();
-                            let on_open_cell_menu: CellMenuOpenHandler = Rc::new(move |pos, _, cx| {
+                            let on_open_cell_menu: CellMenuOpenHandler = Rc::new(move |pane, pos, _, cx| {
                                 let _ = menu_handle.update(cx, |this, cx| {
-                                    this.open_cell_menu(pos, cx);
+                                    this.open_cell_menu(pane, pos, cx);
                                 });
                             });
-                            let grid = cx.new(|cx| {
-                                TableState::new(
-                                    Grid::new(data, on_open_filter, on_open_cell_menu),
-                                    window,
-                                    cx,
-                                )
-                                .cell_selectable(true)
-                                .row_header(false)
-                                .row_selectable(false)
-                                .loop_selection(false)
+                            let hide_handle = cx.entity().downgrade();
+                            let on_hide_column: HideColumnHandler = Rc::new(move |upper, _, cx| {
+                                let _ = hide_handle.update(cx, |this, cx| {
+                                    this.set_column_hidden(&upper, true, cx);
+                                });
                             });
-                            let grid_for_select = grid.clone();
-                            this.grid_events = Some(cx.subscribe_in(&grid, window, move |this, _, event, _, cx| {
-                                match *event {
-                                    TableEvent::SelectCell(view_row, col) if col > 0 => {
-                                        let detail_cell = grid_for_select.update(cx, |table, _| {
-                                            let d = table.delegate_mut();
-                                            d.on_table_select_cell(view_row, col - 1);
-                                            d.source_row(view_row).map(|row| (row, col - 1))
-                                        });
-                                        this.selected_cell = detail_cell;
-                                        this.cell_menu = None;
-                                        cx.notify();
+                            let core = Rc::new(RefCell::new(GridCore::new(data)));
+                            let make_table = |pane: GridPane, window: &mut Window, cx: &mut Context<Self>| {
+                                let core = core.clone();
+                                let on_open_filter = on_open_filter.clone();
+                                let on_open_cell_menu = on_open_cell_menu.clone();
+                                let on_hide_column = on_hide_column.clone();
+                                cx.new(|cx| {
+                                    TableState::new(
+                                        Grid::new(
+                                            core,
+                                            pane,
+                                            on_open_filter,
+                                            on_open_cell_menu,
+                                            on_hide_column,
+                                        ),
+                                        window,
+                                        cx,
+                                    )
+                                    .cell_selectable(true)
+                                    .row_header(false)
+                                    .row_selectable(false)
+                                    .loop_selection(false)
+                                })
+                            };
+                            let unified = make_table(GridPane::Unified, window, cx);
+                            let split_left = make_table(GridPane::SplitLeft, window, cx);
+                            let split_right = make_table(GridPane::SplitRight, window, cx);
+                            let subscribe_pane = |pane: GridPane,
+                                                  entity: &Entity<TableState<Grid>>,
+                                                  peer: Option<Entity<TableState<Grid>>>,
+                                                  window: &mut Window,
+                                                  cx: &mut Context<Self>| {
+                                let table_for_events = entity.clone();
+                                cx.subscribe_in(entity, window, move |this, _, event, _, cx| {
+                                    match *event {
+                                        TableEvent::SelectCell(view_row, col) if col > 0 => {
+                                            let detail_cell = table_for_events.update(cx, |table, _| {
+                                                table.delegate_mut().on_table_select_cell(view_row, col - 1);
+                                                let core = table.delegate().core.borrow();
+                                                let sr = core.source_row(view_row)?;
+                                                let sc = core.source_col(col - 1)?;
+                                                Some((sr, sc))
+                                            });
+                                            if let Some(peer) = &peer {
+                                                peer.update(cx, clear_table_focus_only);
+                                            }
+                                            this.active_pane = pane;
+                                            this.selected_cell = detail_cell;
+                                            this.cell_menu = None;
+                                            cx.notify();
+                                        }
+                                        TableEvent::SelectColumn(col) if col > 0 => {
+                                            let focus_cell = table_for_events.update(cx, |table, cx| {
+                                                let focus = {
+                                                    let mut core = table.delegate().core.borrow_mut();
+                                                    let rows = core.visible_rows.len();
+                                                    core.selection.select_column(col - 1, rows, false, false);
+                                                    core.selection.focus.and_then(|(vr, vc)| {
+                                                        let sr = core.source_row(vr)?;
+                                                        let sc = core.source_col(vc)?;
+                                                        Some((sr, sc))
+                                                    })
+                                                };
+                                                sync_table_focus_from_selection(table, cx);
+                                                focus
+                                            });
+                                            if let Some(peer) = &peer {
+                                                peer.update(cx, clear_table_focus_only);
+                                            }
+                                            this.active_pane = pane;
+                                            this.selected_cell = focus_cell;
+                                            this.cell_menu = None;
+                                            cx.notify();
+                                        }
+                                        TableEvent::ClearSelection => {
+                                            let (was_synced, detail_cell) =
+                                                table_for_events.update(cx, |table, _| {
+                                                    let was_synced = table.delegate_mut().on_table_clear_selection();
+                                                    let core = table.delegate().core.borrow();
+                                                    let rows = core.visible_rows.len();
+                                                    let cols = core.visible_cols.len();
+                                                    let cell = core
+                                                        .selection
+                                                        .focus
+                                                        .filter(|&(vr, vc)| {
+                                                            vr < rows
+                                                                && vc < cols
+                                                                && core.selection.is_selected(vr, vc)
+                                                        })
+                                                        .and_then(|(vr, vc)| {
+                                                            let sr = core.source_row(vr)?;
+                                                            let sc = core.source_col(vc)?;
+                                                            Some((sr, sc))
+                                                        });
+                                                    (was_synced, cell)
+                                                });
+                                            if !was_synced && let Some(peer) = &peer {
+                                                peer.update(cx, clear_table_focus_only);
+                                            }
+                                            this.selected_cell = detail_cell;
+                                            this.cell_menu = None;
+                                            cx.notify();
+                                        }
+                                        _ => {}
                                     }
-                                    TableEvent::SelectColumn(col) if col > 0 => {
-                                        let focus_cell = grid_for_select.update(cx, |table, cx| {
-                                            let rows = table.delegate().visible_rows.len();
-                                            table.delegate_mut().selection.select_column(col - 1, rows, false, false);
-                                            sync_table_focus_from_selection(table, cx);
-                                            table
-                                                .delegate()
-                                                .selection
-                                                .focus
-                                                .and_then(|(vr, dc)| table.delegate().source_row(vr).map(|r| (r, dc)))
-                                        });
-                                        this.selected_cell = focus_cell;
-                                        this.cell_menu = None;
-                                        cx.notify();
-                                    }
-                                    TableEvent::ClearSelection => {
-                                        let detail_cell = grid_for_select.update(cx, |table, _| {
-                                            let d = table.delegate_mut();
-                                            d.on_table_clear_selection();
-                                            let rows = d.visible_rows.len();
-                                            let cols = d.data.columns.len();
-                                            d.selection
-                                                .focus
-                                                .filter(|&(vr, dc)| {
-                                                    vr < rows
-                                                        && dc < cols
-                                                        && d.selection.is_selected(vr, dc)
-                                                })
-                                                .and_then(|(vr, dc)| {
-                                                    d.source_row(vr).map(|row| (row, dc))
-                                                })
-                                        });
-                                        this.selected_cell = detail_cell;
-                                        this.cell_menu = None;
-                                        cx.notify();
-                                    }
-                                    _ => {}
-                                }
-                            }));
+                                })
+                            };
+                            let sub_unified = subscribe_pane(GridPane::Unified, &unified, None, window, cx);
+                            let sub_left = subscribe_pane(
+                                GridPane::SplitLeft,
+                                &split_left,
+                                Some(split_right.clone()),
+                                window,
+                                cx,
+                            );
+                            let sub_right = subscribe_pane(
+                                GridPane::SplitRight,
+                                &split_right,
+                                Some(split_left.clone()),
+                                window,
+                                cx,
+                            );
                             this.selected_cell = None;
                             this.cell_menu = None;
+                            this.column_chooser = None;
+                            this.column_chooser_sub = None;
                             this.filter_popup = None;
                             this.filter_sub = None;
-                            this.grid = Some(grid);
+                            this.split_scroll_v = px(0.);
+                            this.split_scroll_h = px(0.);
+                            this.active_pane = match this.view_mode {
+                                DiffViewMode::Unified => GridPane::Unified,
+                                DiffViewMode::Split => GridPane::SplitLeft,
+                            };
+                            this.grids = Some(GridViews {
+                                core,
+                                unified,
+                                split_left,
+                                split_right,
+                                _subs: [sub_unified, sub_left, sub_right],
+                            });
                         }
                     }
                     Err(error) => {
@@ -3713,7 +5302,10 @@ impl App {
                     let mut changed_ui = false;
                     for (i, new_files) in updated_files.into_iter().enumerate() {
                         let Some(new_files) = new_files else { continue };
-                        if this.sides[i].dir != dirs[i] || this.sides[i].select.read(cx).is_open() {
+                        if this.sides[i].dir != dirs[i]
+                            || this.sides[i].select.read(cx).is_open()
+                            || this.sides[i].select.focus_handle(cx).is_focused(window)
+                        {
                             continue;
                         }
                         let prev = this.sides[i].selected(cx).cloned();
@@ -3853,6 +5445,7 @@ fn compare_files(
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_split_scroll(cx);
         let theme = UiTheme::read(cx).clone();
         let appearance = UiTheme::appearance(cx);
         let colors = theme.colors.clone();
@@ -3863,30 +5456,61 @@ impl Render for App {
         let clear_left = cx.listener(|this, _, window, cx| this.clear_side(0, window, cx));
         let clear_right = cx.listener(|this, _, window, cx| this.clear_side(1, window, cx));
         let clear_filters = cx.listener(|this, _, _, cx| this.clear_all_filters(cx));
-        let copy_selected = cx.listener(|this, _, window, cx| {
-            this.copy_selection(CopyMode::Display, false, window, cx);
+        let show_all_cols = cx.listener(|this, _, _, cx| this.show_all_columns(cx));
+        let copy_mode = self.default_copy_mode();
+        let copy_selected = cx.listener(move |this, _, window, cx| {
+            this.copy_selection(copy_mode, false, window, cx);
         });
         let reset_tolerance = cx.listener(|this, _, window, cx| this.reset_tolerance(window, cx));
+        let switch_unified = cx.listener(|this, _, _, cx| this.set_view_mode(DiffViewMode::Unified, cx));
+        let switch_split = cx.listener(|this, _, _, cx| this.set_view_mode(DiffViewMode::Split, cx));
         let has_left = self.sides[0].selected(cx).is_some();
         let has_right = self.sides[1].selected(cx).is_some();
         let any_selected = has_left || has_right;
         let compared_sides = (self.compared_paths.0.is_some(), self.compared_paths.1.is_some());
+        let left_file_label = self
+            .compared_paths
+            .0
+            .as_deref()
+            .map(file_name)
+            .unwrap_or_else(|| "空数据集".into());
+        let right_file_label = self
+            .compared_paths
+            .1
+            .as_deref()
+            .map(file_name)
+            .unwrap_or_else(|| "空数据集".into());
         let copy_feedback_text = self.copy_feedback.as_ref().map(|(_, msg)| msg.clone());
-        let status_bar = match &self.grid {
-            Some(grid) => {
-                let delegate = grid.read(cx).delegate();
-                let filter_info = (delegate.active_filter_count(), delegate.visible_rows.len());
-                let selected_count = delegate
+        let (column_counts, row_counts) = match &self.grids {
+            Some(grids) => {
+                let core = grids.core.borrow();
+                (
+                    Some((
+                        core.data.visible_column_count(),
+                        core.data.columns.len(),
+                        core.data.hidden_column_count(),
+                    )),
+                    (core.data.left.rows, core.data.right.rows),
+                )
+            }
+            None => (None, (0, 0)),
+        };
+        let status_bar = match &self.grids {
+            Some(grids) => {
+                let core = grids.core.borrow();
+                let filter_info = (core.active_filter_count(), core.visible_rows.len());
+                let selected_count = core
                     .selection
-                    .selected_count(delegate.visible_rows.len(), delegate.data.columns.len());
+                    .selected_count(core.visible_rows.len(), core.visible_cols.len());
                 diff_summary_bar(
-                    &delegate.data,
+                    &core.data,
                     compared_sides,
                     filter_info,
                     (selected_count, copy_feedback_text),
                     palette,
                     &colors,
                     clear_filters,
+                    show_all_cols,
                     copy_selected,
                 )
                 .into_any_element()
@@ -3905,8 +5529,9 @@ impl Render for App {
             this.detail_hex_mode = !this.detail_hex_mode;
             cx.notify();
         });
-        let detail = self.grid.as_ref().zip(self.selected_cell).and_then(|(grid, (row, col))| {
-            let data = &grid.read(cx).delegate().data;
+        let detail = self.grids.as_ref().zip(self.selected_cell).and_then(|(grids, (row, col))| {
+            let core = grids.core.borrow();
+            let data = &core.data;
             let column = data.columns.get(col)?;
             let (left_cell, right_cell) = data.cells(row, col);
             let (left_fmt, right_fmt) = data.column_formats(col);
@@ -3926,7 +5551,7 @@ impl Render for App {
                 detail_hex_mode,
             );
             Some((
-                format!("第 {} 行 · {}", row + 1, column.name),
+                format!("{} · {}", data.row_detail_label(row), column.name),
                 diff,
                 num_delta,
                 left_side,
@@ -3941,6 +5566,40 @@ impl Render for App {
             .cell_menu
             .as_ref()
             .map(|menu| render_cell_context_menu(menu, window.viewport_size(), &theme, cx));
+        let column_chooser_overlay = self.column_chooser.as_ref().zip(self.grids.as_ref()).map(
+            |(popup, grids)| {
+                let snapshot = {
+                    let core = grids.core.borrow();
+                    let data = &core.data;
+                    ColumnChooserSnapshot {
+                        total_cols: data.columns.len(),
+                        visible_total: data.visible_column_count(),
+                        hidden_total: data.hidden_column_count(),
+                        items: data
+                            .columns
+                            .iter()
+                            .map(|col| {
+                                let upper = col.name.to_ascii_uppercase();
+                                let hidden = data.is_upper_hidden(&upper);
+                                (col.name.clone(), upper, hidden, col.diff, col.changed_cells)
+                            })
+                            .collect(),
+                    }
+                };
+                render_column_chooser_popup(
+                    popup,
+                    snapshot,
+                    window.viewport_size(),
+                    &theme,
+                    palette,
+                    cx,
+                )
+            },
+        );
+        let column_chooser_open = self.column_chooser.is_some();
+        let toggle_column_chooser = cx.listener(|this, event: &ClickEvent, window, cx| {
+            this.toggle_column_chooser(event.position(), window, cx);
+        });
         let update_button = update_title_button(
             &self.update,
             &colors,
@@ -3987,14 +5646,14 @@ impl Render for App {
                             .when(cfg!(target_os = "windows"), |el| el.occlude())
                             .child(update_button),
                     )
-                    .child(theme_switcher(appearance)),
+                    .child(theme_switcher(appearance, &theme)),
             )
             .child(
                 div().flex_1().min_h_0().flex().flex_col().gap(px(12.)).p(px(16.))
                     .children(update_banner)
                     .child(div().flex().gap(px(12.))
-                        .child(folder_card("左侧数据集", &self.sides[0], true, has_left, self.choosing_folder, colors.border, palette, browse_left, clear_left))
-                        .child(folder_card("右侧数据集", &self.sides[1], false, has_right, self.choosing_folder, colors.border, palette, browse_right, clear_right)))
+                        .child(folder_card("左侧数据集", &self.sides[0], true, has_left, self.choosing_folder, colors.card, colors.border, palette, browse_left, clear_left))
+                        .child(folder_card("右侧数据集", &self.sides[1], false, has_right, self.choosing_folder, colors.card, colors.border, palette, browse_right, clear_right)))
                     .child(
                         div()
                             .flex()
@@ -4050,6 +5709,47 @@ impl Render for App {
                                                 )
                                             }),
                                     )
+                                    .when_some(column_counts, |el, (visible_cols, total_cols, hidden_cols)| {
+                                        let label = if hidden_cols > 0 {
+                                            format!("列 ({visible_cols}/{total_cols})")
+                                        } else {
+                                            format!("列 ({total_cols})")
+                                        };
+                                        el.child(
+                                            Button::new("toggle-column-chooser")
+                                                .variant(if column_chooser_open || hidden_cols > 0 {
+                                                    ButtonVariant::Outline
+                                                } else {
+                                                    ButtonVariant::Ghost
+                                                })
+                                                .size(ButtonSize::Xs)
+                                                .aria_label("管理显示或隐藏列")
+                                                .on_click(toggle_column_chooser)
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/lucide/columns-3.svg")
+                                                                .size(px(12.))
+                                                                .text_color(if hidden_cols > 0 || column_chooser_open {
+                                                                    colors.info
+                                                                } else {
+                                                                    colors.foreground
+                                                                }),
+                                                        )
+                                                        .child(label),
+                                                ),
+                                        )
+                                    })
+                                    .child(view_mode_switcher(
+                                        self.view_mode,
+                                        &theme,
+                                        switch_unified,
+                                        switch_split,
+                                    ))
                                     .children(hint.map(|text| {
                                         div()
                                             .flex_shrink_0()
@@ -4059,8 +5759,81 @@ impl Render for App {
                                     })),
                             ),
                     )
-                    .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(match &self.grid {
-                        Some(grid) => DataTable::new(grid).accessibility_label("SAS 数据集差异表").into_any_element(),
+                    .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(match &self.grids {
+                        Some(grids) => match self.view_mode {
+                            DiffViewMode::Unified => DataTable::new(&grids.unified)
+                                .accessibility_label("SAS 数据集差异表")
+                                .into_any_element(),
+                            DiffViewMode::Split => div()
+                                .id("split-diff-container")
+                                .size_full()
+                                .flex()
+                                .gap(px(10.))
+                                .on_scroll(cx.listener(|this, _, _, cx| this.sync_split_scroll(cx)))
+                                .child(
+                                    div()
+                                        .id("split-left-pane")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .px(px(2.))
+                                                .text_xs()
+                                                .child(diff_pill("-", palette.removed_bg, palette.removed_fg))
+                                                .child(div().font_weight(FontWeight::SEMIBOLD).child("左侧"))
+                                                .child(div().flex_1().min_w_0().truncate().text_color(colors.muted_foreground).child(left_file_label))
+                                                .child(div().flex_shrink_0().text_color(colors.muted_foreground).child(format!("{} 行", row_counts.0))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(DataTable::new(&grids.split_left).accessibility_label("左侧 SAS 数据集")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("split-right-pane")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .px(px(2.))
+                                                .text_xs()
+                                                .child(diff_pill("+", palette.added_bg, palette.added_fg))
+                                                .child(div().font_weight(FontWeight::SEMIBOLD).child("右侧"))
+                                                .child(div().flex_1().min_w_0().truncate().text_color(colors.muted_foreground).child(right_file_label))
+                                                .child(div().flex_shrink_0().text_color(colors.muted_foreground).child(format!("{} 行", row_counts.1))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(DataTable::new(&grids.split_right).accessibility_label("右侧 SAS 数据集")),
+                                        ),
+                                )
+                                .into_any_element(),
+                        },
                         None => div().size_full().flex().items_center().justify_center()
                             .rounded(px(8.)).border_1().border_color(colors.border)
                             .text_color(colors.muted_foreground).child(if self.comparing {
@@ -4116,6 +5889,7 @@ impl Render for App {
                     .child(legend_bar(palette, colors.muted_foreground)),
             )
             .when_some(filter_overlay, |root, overlay| root.child(overlay))
+            .when_some(column_chooser_overlay, |root, overlay| root.child(overlay))
             .when_some(cell_menu_overlay, |root, overlay| root.child(overlay))
     }
 }
@@ -4427,35 +6201,490 @@ fn render_filter_popup(
     .with_priority(POPUP_PRIORITY)
 }
 
-fn theme_switcher(current: Appearance) -> impl IntoElement {
-    let options = [
-        ("theme-light", "浅色", "切换到浅色主题", Appearance::Light),
-        ("theme-dark", "深色", "切换到深色主题", Appearance::Dark),
-        ("theme-system", "跟随系统", "跟随系统明暗主题", Appearance::System),
-    ];
+const SEGMENTED_SPRING: SpringConfig = SpringConfig::new(400.0, 36.0, 1.0);
+const SEGMENTED_PAD: f32 = 2.0;
+const SEGMENTED_GAP: f32 = 2.0;
+const SEGMENTED_ITEM_H: f32 = 22.0;
+
+struct SegmentedItem {
+    id: &'static str,
+    label: &'static str,
+    icon: Option<&'static str>,
+    width: f32,
+    on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static>,
+}
+
+fn segmented_thumb_rect(widths: &[f32], pad: f32, gap: f32, pos: f32) -> (f32, f32) {
+    if widths.is_empty() {
+        return (pad, 0.0);
+    }
+    let last = widths.len() - 1;
+    let clamped = pos.clamp(0.0, last as f32);
+    let lo = (clamped.floor() as usize).min(last);
+    let hi = (lo + 1).min(last);
+    let t = clamped - lo as f32;
+    let x_lo = pad + widths[..lo].iter().map(|w| w + gap).sum::<f32>();
+    let x_hi = if hi == lo {
+        x_lo
+    } else {
+        x_lo + widths[lo] + gap
+    };
+    (x_lo + (x_hi - x_lo) * t, widths[lo] + (widths[hi] - widths[lo]) * t)
+}
+
+fn segmented_control(
+    thumb_id: &'static str,
+    items: Vec<SegmentedItem>,
+    active_index: usize,
+    theme: &UiTheme,
+) -> Div {
+    let colors = &theme.colors;
+    let is_dark = theme.mode == ThemeMode::Dark;
+    let widths: Vec<f32> = items.iter().map(|item| item.width).collect();
+    let clamped_active = active_index.min(items.len().saturating_sub(1));
+    let (track_bg, track_border, thumb_bg, thumb_border) = if is_dark {
+        (
+            rgb(0x15171b),
+            colors.border.opacity(0.9),
+            colors.accent,
+            colors.foreground.opacity(0.14),
+        )
+    } else {
+        (
+            colors.muted,
+            colors.border.opacity(0.65),
+            colors.background,
+            colors.border.opacity(0.6),
+        )
+    };
+    let thumb_shadow = theme.shadows.sm.to_vec();
+    let thumb = div()
+        .absolute()
+        .top(px(SEGMENTED_PAD))
+        .h(px(SEGMENTED_ITEM_H))
+        .rounded(px(6.))
+        .bg(thumb_bg)
+        .border_1()
+        .border_color(thumb_border)
+        .shadow(thumb_shadow)
+        .with_spring(
+            thumb_id,
+            SpringAnimation::new(SEGMENTED_SPRING)
+                .to(clamped_active as f32)
+                .with_epsilon(0.0005),
+            move |el, pos| {
+                let (x, w) = segmented_thumb_rect(&widths, SEGMENTED_PAD, SEGMENTED_GAP, pos);
+                el.left(px(x)).w(px(w))
+            },
+        );
     div()
+        .relative()
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap(px(2.))
+        .gap(px(SEGMENTED_GAP))
+        .p(px(SEGMENTED_PAD))
+        .rounded(px(8.))
+        .bg(track_bg)
+        .border_1()
+        .border_color(track_border)
+        .child(thumb)
+        .children(items.into_iter().enumerate().map(|(ix, item)| {
+            let active = ix == clamped_active;
+            let text_color = if active {
+                colors.foreground
+            } else {
+                colors.muted_foreground
+            };
+            let hover_fg = colors.foreground;
+            div()
+                .id(item.id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .w(px(item.width))
+                .h(px(SEGMENTED_ITEM_H))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(text_color)
+                .when(active, |el| el.font_weight(FontWeight::MEDIUM))
+                .when(!active, |el| el.hover(move |s| s.text_color(hover_fg)))
+                .when_some(item.icon, |el, path| {
+                    el.child(svg().path(path).size(px(12.)).text_color(text_color))
+                })
+                .child(div().whitespace_nowrap().child(item.label))
+                .on_click(item.on_click)
+        }))
+}
+
+fn theme_switcher(current: Appearance, theme: &UiTheme) -> impl IntoElement {
+    let options = [
+        ("theme-light", "浅色", "icons/lucide/sun.svg", 60.0, Appearance::Light),
+        ("theme-dark", "深色", "icons/lucide/moon.svg", 60.0, Appearance::Dark),
+        (
+            "theme-system",
+            "跟随系统",
+            "icons/lucide/monitor.svg",
+            88.0,
+            Appearance::System,
+        ),
+    ];
+    let active_index = match current {
+        Appearance::Light => 0,
+        Appearance::Dark => 1,
+        Appearance::System => 2,
+    };
+    let items = options
+        .into_iter()
+        .map(|(id, label, icon, width, target)| SegmentedItem {
+            id,
+            label,
+            icon: Some(icon),
+            width,
+            on_click: Box::new(move |_, _, cx| {
+                UiTheme::set_appearance(cx, target);
+                fix_table_selection_overlay(cx);
+            }),
+        })
+        .collect();
+    segmented_control("theme-segmented-thumb", items, active_index, theme)
         .mr(px(4.))
         .when(cfg!(target_os = "windows"), |el| el.occlude())
-        .children(options.into_iter().map(|(id, label, aria, target)| {
-            let active = current == target;
-            Button::new(id)
-                .size(ButtonSize::Xs)
-                .variant(if active {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .aria_label(aria)
-                .label(label)
-                .on_click(move |_, _, cx| {
-                    UiTheme::set_appearance(cx, target);
-                    fix_table_selection_overlay(cx);
-                })
-        }))
+}
+
+fn view_mode_switcher(
+    current: DiffViewMode,
+    theme: &UiTheme,
+    switch_unified: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+    switch_split: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+) -> impl IntoElement {
+    let active_index = match current {
+        DiffViewMode::Unified => 0,
+        DiffViewMode::Split => 1,
+    };
+    let items = vec![
+        SegmentedItem {
+            id: "view-mode-unified",
+            label: "单表",
+            icon: Some("icons/lucide/table.svg"),
+            width: 60.0,
+            on_click: Box::new(switch_unified),
+        },
+        SegmentedItem {
+            id: "view-mode-split",
+            label: "左右双表",
+            icon: Some("icons/lucide/columns-2.svg"),
+            width: 88.0,
+            on_click: Box::new(switch_split),
+        },
+    ];
+    segmented_control("view-mode-segmented-thumb", items, active_index, theme)
+}
+
+struct ColumnChooserSnapshot {
+    total_cols: usize,
+    visible_total: usize,
+    hidden_total: usize,
+    items: Vec<(String, String, bool, ColumnDiff, usize)>,
+}
+
+fn render_column_chooser_popup(
+    popup: &ColumnChooserPopup,
+    snapshot: ColumnChooserSnapshot,
+    viewport: gpui_kit::Size<Pixels>,
+    theme: &UiTheme,
+    palette: DiffPalette,
+    cx: &mut Context<App>,
+) -> impl IntoElement + use<> {
+    let colors = &theme.colors;
+    let popup_w = 296.0_f32;
+    let estimated_h = 360.0_f32;
+    let vw = f32::from(viewport.width);
+    let vh = f32::from(viewport.height);
+    let left = (f32::from(popup.anchor.x) - popup_w + 24.0)
+        .min((vw - popup_w - 8.0).max(8.0))
+        .max(8.0);
+    let top = (f32::from(popup.anchor.y) + 12.0)
+        .min((vh - estimated_h - 8.0).max(40.0))
+        .max(40.0);
+    let hover_bg = colors.accent;
+
+    let total_cols = snapshot.total_cols;
+    let visible_total = snapshot.visible_total;
+    let hidden_total = snapshot.hidden_total;
+
+    let needle = popup.search.trim().to_lowercase();
+    let matching: Vec<_> = snapshot
+        .items
+        .into_iter()
+        .filter(|(name, _, _, _, _)| needle.is_empty() || name.to_lowercase().contains(&needle))
+        .collect();
+    let matching_total = matching.len();
+    let matching_visible = matching.iter().filter(|(_, _, hidden, _, _)| !*hidden).count();
+    let tri = if matching_total == 0 || matching_visible == 0 {
+        Some(false)
+    } else if matching_visible == matching_total {
+        Some(true)
+    } else {
+        None
+    };
+
+    let mut list_items: Vec<AnyElement> = Vec::new();
+    let list_h = if matching.is_empty() {
+        list_items.push(
+            div()
+                .flex_shrink_0()
+                .px(px(10.))
+                .py(px(8.))
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child("没有匹配的列")
+                .into_any_element(),
+        );
+        36.0
+    } else {
+        for (i, (name, upper, hidden, diff, changed_cells)) in
+            matching.into_iter().take(MAX_FILTER_LIST_RENDERED).enumerate()
+        {
+            let visible = !hidden;
+            let status_pill = if hidden {
+                Some(diff_pill(
+                    SharedString::from("已隐藏"),
+                    colors.muted,
+                    colors.muted_foreground,
+                ))
+            } else {
+                match diff {
+                    ColumnDiff::LeftOnly => Some(diff_pill(
+                        SharedString::from("仅左"),
+                        palette.removed_emphasis_bg,
+                        palette.removed_fg,
+                    )),
+                    ColumnDiff::RightOnly => Some(diff_pill(
+                        SharedString::from("仅右"),
+                        palette.added_emphasis_bg,
+                        palette.added_fg,
+                    )),
+                    ColumnDiff::Changed => Some(diff_pill(
+                        SharedString::from(format!("~{changed_cells}")),
+                        palette.changed_row_bg,
+                        palette.changed_fg,
+                    )),
+                    ColumnDiff::Same => None,
+                }
+            };
+            let upper_for_click = upper;
+            let name_color = if hidden {
+                colors.muted_foreground
+            } else {
+                colors.foreground
+            };
+            list_items.push(
+                div()
+                    .id(("col-chooser-item", i))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(26.))
+                    .mx(px(4.))
+                    .px(px(6.))
+                    .rounded(theme.radius.sm)
+                    .cursor_pointer()
+                    .text_xs()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_column_hidden(&upper_for_click, visible, cx);
+                    }))
+                    .child(checkbox_box(visible, false, theme))
+                    .child(div().min_w_0().flex_1().truncate().text_color(name_color).child(name))
+                    .when_some(status_pill, |el, pill| el.child(pill))
+                    .into_any_element(),
+            );
+        }
+        let has_overflow = matching_total > MAX_FILTER_LIST_RENDERED;
+        if has_overflow {
+            list_items.push(
+                div()
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(format!(
+                        "已显示前 {MAX_FILTER_LIST_RENDERED} / {matching_total} 列，请用搜索缩小范围"
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let rendered_rows =
+            matching_total.min(MAX_FILTER_LIST_RENDERED) + usize::from(has_overflow);
+        ((rendered_rows as f32) * 26.0 + 8.0).min(230.0)
+    };
+
+    let list_area = div()
+        .relative()
+        .w_full()
+        .h(px(list_h))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("column-chooser-list")
+                .size_full()
+                .track_scroll(&popup.scroll_handle)
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_full()
+                        .py(px(4.))
+                        .pr(px(10.))
+                        .children(list_items),
+                ),
+        )
+        .child(
+            scroll_area_scrollbar_for("column-chooser-scrollbar", &popup.scroll_handle, cx)
+                .mode(ScrollbarMode::Always),
+        );
+
+    deferred(
+        div()
+            .id("column-chooser-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.close_column_chooser(cx);
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                this.close_column_chooser(cx);
+            }))
+            .child(
+                div()
+                    .id("column-chooser-popup")
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(popup_w))
+                    .occlude()
+                    .bg(colors.popover)
+                    .text_color(colors.popover_foreground)
+                    .border_1()
+                    .border_color(colors.border)
+                    .rounded(theme.radius.lg)
+                    .shadow(theme.shadows.lg.to_vec())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .py(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .px(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("列管理"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .child(format!("{visible_total}/{total_cols} 显示")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child("隐藏的列不参与 Diff 计算"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .child(
+                                Input::new(&popup.search_input)
+                                    .aria_label("搜索列名")
+                                    .h(px(28.))
+                                    .text_xs(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("column-chooser-select-all")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .border_t_1()
+                            .border_b_1()
+                            .border_color(colors.border)
+                            .cursor_pointer()
+                            .text_xs()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_all_chooser_columns(cx);
+                            }))
+                            .child(checkbox_box(tri == Some(true), tri.is_none(), theme))
+                            .child(div().flex_1().child("全选"))
+                            .child(
+                                div()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("{matching_visible}/{matching_total}")),
+                            ),
+                    )
+                    .child(list_area)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .pt(px(4.))
+                            .border_t_1()
+                            .border_color(colors.border)
+                            .when(hidden_total > 0, |el| {
+                                el.child(
+                                    Button::new("col-chooser-show-all")
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Xs)
+                                        .label("全部显示")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_all_columns(cx);
+                                        })),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("col-chooser-close")
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Xs)
+                                    .label("关闭")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_column_chooser(cx);
+                                    })),
+                            ),
+                    ),
+            ),
+    )
+    .with_priority(POPUP_PRIORITY)
 }
 
 fn render_cell_context_menu(
@@ -4466,7 +6695,10 @@ fn render_cell_context_menu(
 ) -> impl IntoElement + use<> {
     let colors = &theme.colors;
     let menu_w = 216.0_f32;
-    let item_count = 4 + usize::from(menu.has_left) + usize::from(menu.has_right);
+    let item_count = 4
+        + usize::from(menu.has_left)
+        + usize::from(menu.has_right)
+        + usize::from(menu.selected_cols > 0);
     let estimated_h = (item_count as f32) * 28.0 + 36.0;
     let vw = f32::from(viewport.width);
     let vh = f32::from(viewport.height);
@@ -4480,7 +6712,7 @@ fn render_cell_context_menu(
     let muted = colors.muted_foreground;
 
     let menu_item = |id: &'static str,
-                     label: &'static str,
+                     label: SharedString,
                      shortcut: &'static str,
                      on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut GpuiApp)>| {
         div()
@@ -4503,6 +6735,8 @@ fn render_cell_context_menu(
             })
     };
 
+    let menu_pane = menu.pane;
+    let default_copy_mode = menu_pane.default_copy_mode();
     let mut card = div()
         .id("cell-context-menu")
         .absolute()
@@ -4534,25 +6768,25 @@ fn render_cell_context_menu(
         )
         .child(menu_item(
             "ctx-copy",
-            "复制",
+            "复制".into(),
             "Ctrl+C",
-            Box::new(cx.listener(|this, _, window, cx| {
-                this.copy_selection(CopyMode::Display, false, window, cx);
+            Box::new(cx.listener(move |this, _, window, cx| {
+                this.copy_selection(default_copy_mode, false, window, cx);
             })),
         ))
         .child(menu_item(
             "ctx-copy-headers",
-            "带表头复制",
+            "带表头复制".into(),
             "Ctrl+Shift+C",
-            Box::new(cx.listener(|this, _, window, cx| {
-                this.copy_selection(CopyMode::Display, true, window, cx);
+            Box::new(cx.listener(move |this, _, window, cx| {
+                this.copy_selection(default_copy_mode, true, window, cx);
             })),
         ));
 
     if menu.has_left {
         card = card.child(menu_item(
             "ctx-copy-left",
-            "仅复制左侧值",
+            "仅复制左侧值".into(),
             "",
             Box::new(cx.listener(|this, _, window, cx| {
                 this.copy_selection(CopyMode::LeftOnly, false, window, cx);
@@ -4562,7 +6796,7 @@ fn render_cell_context_menu(
     if menu.has_right {
         card = card.child(menu_item(
             "ctx-copy-right",
-            "仅复制右侧值",
+            "仅复制右侧值".into(),
             "",
             Box::new(cx.listener(|this, _, window, cx| {
                 this.copy_selection(CopyMode::RightOnly, false, window, cx);
@@ -4570,11 +6804,29 @@ fn render_cell_context_menu(
         ));
     }
 
+    if menu.selected_cols > 0 {
+        let hide_label: SharedString = if menu.selected_cols == 1 {
+            "隐藏当前列（不参与 Diff）".into()
+        } else {
+            format!("隐藏选中的 {} 列（不参与 Diff）", menu.selected_cols).into()
+        };
+        card = card
+            .child(div().h(px(1.)).my(px(2.)).bg(colors.border))
+            .child(menu_item(
+                "ctx-hide-cols",
+                hide_label,
+                "",
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.hide_selected_columns(cx);
+                })),
+            ));
+    }
+
     card = card
         .child(div().h(px(1.)).my(px(2.)).bg(colors.border))
         .child(menu_item(
             "ctx-select-all",
-            "全选",
+            "全选".into(),
             "Ctrl+A",
             Box::new(cx.listener(|this, _, window, cx| {
                 this.select_all_cells(window, cx);
@@ -4582,7 +6834,7 @@ fn render_cell_context_menu(
         ))
         .child(menu_item(
             "ctx-clear-selection",
-            "清除选择",
+            "清除选择".into(),
             "Esc",
             Box::new(cx.listener(|this, _, _, cx| {
                 this.clear_cell_selection(cx);
@@ -4615,11 +6867,14 @@ fn diff_summary_bar(
     palette: DiffPalette,
     colors: &gpuicn::UiColors,
     clear_filters: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
+    show_all_cols: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
     copy_selected: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
 ) -> impl IntoElement {
     let muted = colors.muted_foreground;
     let (active_filters, visible_rows) = filter_info;
     let (selected_count, copy_feedback) = selection_info;
+    let visible_cols = data.visible_column_count();
+    let hidden_cols = data.hidden_column_count();
     let mut bar = div().flex().flex_wrap().items_center().gap(px(8.)).text_sm();
     match sides {
         (true, false) => {
@@ -4630,10 +6885,15 @@ fn diff_summary_bar(
         }
         _ => {}
     }
-    if data.diff_count == 0 && data.left_only_cols == 0 && data.right_only_cols == 0 {
+    if data.diff_count == 0
+        && data.left_only_cols == 0
+        && data.right_only_cols == 0
+        && data.left_only_rows == 0
+        && data.right_only_rows == 0
+    {
         bar = bar
             .child(diff_pill("✓ 完全一致", palette.added_bg, palette.added_fg))
-            .child(div().text_color(muted).child(format!("共 {} 行 · {} 列", data.rows(), data.columns.len())));
+            .child(div().text_color(muted).child(format!("共 {} 行 · {} 列", data.rows(), visible_cols)));
     } else {
         if data.changed_cells > 0 {
             bar = bar.child(diff_pill(format!("~ {} 处值变更", data.changed_cells), palette.changed_bg, palette.changed_fg));
@@ -4651,7 +6911,7 @@ fn diff_summary_bar(
         if data.changed_rows > 0 {
             bar = bar.child(diff_pill(format!("~{} 变更行", data.changed_rows), palette.changed_bg, palette.changed_fg));
         }
-        bar = bar.child(div().text_xs().text_color(muted).child(format!("列({})", data.columns.len())));
+        bar = bar.child(div().text_xs().text_color(muted).child(format!("列({visible_cols})")));
         if data.left_only_cols > 0 {
             bar = bar.child(diff_pill(format!("-{} 仅左列", data.left_only_cols), palette.removed_bg, palette.removed_fg));
         }
@@ -4661,6 +6921,21 @@ fn diff_summary_bar(
         if data.changed_cols > 0 {
             bar = bar.child(diff_pill(format!("~{} 变更列", data.changed_cols), palette.changed_bg, palette.changed_fg));
         }
+    }
+    if hidden_cols > 0 {
+        bar = bar
+            .child(diff_pill(
+                format!("已隐藏 {hidden_cols} 列"),
+                colors.muted,
+                colors.muted_foreground,
+            ))
+            .child(
+                Button::new("show-all-columns")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Xs)
+                    .label("显示全部列")
+                    .on_click(show_all_cols),
+            );
     }
     if active_filters > 0 {
         bar = bar
@@ -4717,7 +6992,7 @@ fn legend_bar(palette: DiffPalette, muted: Rgba) -> impl IntoElement {
                 .child(div().rounded(px(3.)).px(px(4.)).bg(palette.added_emphasis_bg).text_color(palette.added_fg).child("+ 右值"))
                 .child("）"),
         )
-        .child("按行序和变量名对齐 · [不存在] ≠ SAS 缺失值 · 支持拖拽 / Shift / Ctrl 多选单元格，Ctrl+C 复制")
+        .child("按行内容和变量名对齐 · [不存在] ≠ SAS 缺失值 · 支持拖拽 / Shift / Ctrl 多选单元格，Ctrl+C 复制")
 }
 
 fn legend_swatch(symbol: &'static str, label: &'static str, bg: Rgba, border: Rgba, fg: Rgba) -> impl IntoElement {
@@ -4746,6 +7021,7 @@ fn folder_card(
     is_left: bool,
     has_selection: bool,
     choosing_folder: bool,
+    card_bg: Rgba,
     border: Rgba,
     palette: DiffPalette,
     browse: impl Fn(&ClickEvent, &mut Window, &mut GpuiApp) + 'static,
@@ -4756,14 +7032,14 @@ fn folder_card(
         "请先选择文件夹"
     } else if side.files.is_empty() {
         "未找到 SAS7BDAT 文件"
-    } else { "选择 SAS7BDAT 文件" };
+    } else { "搜索或选择 SAS7BDAT 文件" };
     let (badge, badge_bg, badge_fg, accent_bar, clear_id) = if is_left {
         ("-", palette.removed_bg, palette.removed_fg, palette.removed_bar, "clear-left")
     } else {
         ("+", palette.added_bg, palette.added_fg, palette.added_bar, "clear-right")
     };
     div().flex_1().min_w_0().flex().overflow_hidden()
-        .rounded(px(8.)).border_1().border_color(border)
+        .rounded(px(8.)).bg(card_bg).border_1().border_color(border)
         .child(div().w(px(3.)).flex_shrink_0().bg(accent_bar))
         .child(
             div().flex_1().min_w_0().flex().flex_col().gap(px(8.)).p(px(12.))
@@ -4779,7 +7055,7 @@ fn folder_card(
                         .child(Button::new(title).variant(ButtonVariant::Default).disabled(choosing_folder)
                             .label("选择文件夹…").on_click(browse))))
                 .child(div().text_sm().truncate().child(path))
-                .child(Select::new(&side.select).w_full().aria_label(title)
+                .child(combobox(&side.select).w_full().aria_label(title)
                     .placeholder(placeholder).disabled(side.files.is_empty())),
         )
 }
@@ -4990,12 +7266,58 @@ fn app_logo() -> std::sync::Arc<gpui_kit::Image> {
     ))
 }
 
+fn soft_dark_theme() -> UiTheme {
+    let mut theme = UiTheme::neutral_dark();
+    let c = &mut theme.colors;
+    let fg = rgb(0xe6e8ec);
+    let dark_ink = rgb(0x1b1d22);
+    c.background = rgb(0x1e2024);
+    c.foreground = fg;
+    c.card = rgb(0x24272c);
+    c.card_foreground = fg;
+    c.popover = rgb(0x2b2f37);
+    c.popover_foreground = fg;
+    c.primary = rgb(0xdce1ea);
+    c.primary_foreground = dark_ink;
+    c.secondary = rgb(0x313640);
+    c.secondary_foreground = fg;
+    c.muted = rgb(0x272b32);
+    c.muted_foreground = rgb(0x9aa2b1);
+    c.accent = rgb(0x323741);
+    c.accent_foreground = fg;
+    c.destructive_foreground = fg;
+    c.success_foreground = dark_ink;
+    c.warning_foreground = dark_ink;
+    c.info_foreground = dark_ink;
+    c.border = rgb(0x343942);
+    c.input = rgb(0x3e4450);
+    c.ring = rgb(0x6b778c);
+    c.sidebar = rgb(0x191b1f);
+    c.sidebar_foreground = fg;
+    c.sidebar_accent = rgb(0x2c3038);
+    c.sidebar_accent_foreground = fg;
+    c.sidebar_border = rgb(0x30353e);
+    c.sidebar_ring = rgb(0x6b778c);
+    c.overlay = Rgba {
+        r: 0.06,
+        g: 0.07,
+        b: 0.09,
+        a: 0.55,
+    };
+    theme
+}
+
 fn main() {
     cleanup_old_binary();
-    run(AppConfig::new("SAS 数据集对比").window_options(WindowOptions {
-        window_min_size: Some(size(px(660.), px(500.))),
-        ..title_bar_window_options()
-    }), App::new);
+    run(
+        AppConfig::new("SAS 数据集对比")
+            .themes(UiTheme::neutral_light(), soft_dark_theme())
+            .window_options(WindowOptions {
+                window_min_size: Some(size(px(660.), px(500.))),
+                ..title_bar_window_options()
+            }),
+        App::new,
+    );
 }
 
 #[cfg(test)]
@@ -5022,8 +7344,8 @@ mod tests {
         assert_eq!(diff.rows(), 1);
     }
 
-    fn test_grid(data: DiffData) -> Grid {
-        Grid::new(data, Rc::new(|_, _, _, _| {}), Rc::new(|_, _, _| {}))
+    fn test_grid(data: DiffData) -> GridCore {
+        GridCore::new(data)
     }
 
     #[test]
@@ -5842,38 +8164,344 @@ mod tests {
             ("B", vec![Cell::Number(4.), Cell::Number(5.), Cell::Number(6.)]),
             ("C", vec![Cell::Number(7.), Cell::Number(8.), Cell::Number(9.)]),
         ]);
-        let mut grid = test_grid(DiffData::build(left, right));
+        let core = Rc::new(RefCell::new(test_grid(DiffData::build(left, right))));
+        let mut grid = Grid::new(
+            core.clone(),
+            GridPane::Unified,
+            Rc::new(|_, _, _, _| {}),
+            Rc::new(|_, _, _, _| {}),
+            Rc::new(|_, _, _| {}),
+        );
 
         // Mouse down starts drag and queues a deferred SelectCell event.
-        grid.selection.click_cell(0, 0, false, false);
+        core.borrow_mut().selection.click_cell(0, 0, false, false);
         grid.synced_table_events += 1;
-        assert_eq!(grid.selection.drag_mode, DragMode::Cells);
+        assert_eq!(core.borrow().selection.drag_mode, DragMode::Cells);
 
         // Deferred SelectCell must NOT wipe drag_mode or selection.
-        grid.on_table_select_cell(0, 0);
+        assert!(grid.on_table_select_cell(0, 0));
         assert_eq!(grid.synced_table_events, 0);
-        assert_eq!(grid.selection.drag_mode, DragMode::Cells);
+        assert_eq!(core.borrow().selection.drag_mode, DragMode::Cells);
 
         // Dragging to (1, 2) selects a 2x3 rectangle; deferred SelectCell preserves all 6 cells.
-        assert!(grid.selection.drag_to_cell(1, 2));
+        assert!(core.borrow_mut().selection.drag_to_cell(1, 2));
         grid.synced_table_events += 1;
-        grid.on_table_select_cell(1, 2);
-        assert_eq!(grid.selection.selected_count(3, 3), 6);
+        assert!(grid.on_table_select_cell(1, 2));
+        assert_eq!(core.borrow().selection.selected_count(3, 3), 6);
 
         // Ctrl+Click deselecting focus cell queues deferred ClearSelection; remaining 5 stay selected.
-        grid.selection.click_cell(1, 2, false, true);
-        assert_eq!(grid.selection.selected_count(3, 3), 5);
+        core.borrow_mut().selection.click_cell(1, 2, false, true);
+        assert_eq!(core.borrow().selection.selected_count(3, 3), 5);
         grid.synced_table_events += 1;
-        grid.on_table_clear_selection();
-        assert_eq!(grid.selection.selected_count(3, 3), 5);
+        assert!(grid.on_table_clear_selection());
+        assert_eq!(core.borrow().selection.selected_count(3, 3), 5);
 
         // Unsynced SelectCell (keyboard arrow) collapses selection to that single cell.
-        grid.on_table_select_cell(2, 1);
-        assert_eq!(grid.selection.selected_count(3, 3), 1);
-        assert!(grid.selection.is_selected(2, 1));
+        assert!(!grid.on_table_select_cell(2, 1));
+        assert_eq!(core.borrow().selection.selected_count(3, 3), 1);
+        assert!(core.borrow().selection.is_selected(2, 1));
 
         // Unsynced ClearSelection (Escape) clears all selection.
-        grid.on_table_clear_selection();
-        assert_eq!(grid.selection.selected_count(3, 3), 0);
+        assert!(!grid.on_table_clear_selection());
+        assert_eq!(core.borrow().selection.selected_count(3, 3), 0);
+    }
+
+    #[test]
+    fn hidden_columns_are_excluded_from_diff_view_filters_and_copy() {
+        let left = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(2.)]),
+            ("VAL", vec![Cell::Text("old".into()), Cell::Text("same".into())]),
+            ("L_ONLY", vec![Cell::Number(10.), Cell::Number(20.)]),
+        ]);
+        let right = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(2.)]),
+            ("VAL", vec![Cell::Text("new".into()), Cell::Text("same".into())]),
+            ("R_ONLY", vec![Cell::Number(100.), Cell::Number(200.)]),
+        ]);
+        let mut grid = test_grid(DiffData::build(left, right));
+        assert_eq!(grid.visible_cols, vec![0, 1, 2, 3]);
+        assert_eq!(grid.data.changed_cells, 1);
+        assert_eq!(grid.data.left_only_cols, 1);
+        assert_eq!(grid.data.right_only_cols, 1);
+        assert_eq!(grid.data.changed_rows, 1);
+        assert_eq!(grid.data.row_diff(0), RowDiff::Changed);
+        assert_eq!(grid.data.diff_count, 5);
+
+        // Apply a filter on VAL and on RowStatus = changed.
+        grid.apply_filter(
+            FilterKey::Column("VAL".into()),
+            HashSet::from(["old → new".to_owned()]),
+            2,
+            false,
+        );
+        grid.apply_filter(
+            FilterKey::RowStatus,
+            HashSet::from(["~ 变更行".to_owned()]),
+            2,
+            false,
+        );
+        assert_eq!(grid.visible_rows, vec![0]);
+
+        // Hide VAL: drops its filter, excludes it from diff & row status, updates visible_cols.
+        assert!(grid.set_column_hidden("VAL", true));
+        assert!(!grid.is_filtered(&FilterKey::Column("VAL".into())));
+        assert_eq!(grid.visible_cols, vec![0, 2, 3]);
+        assert_eq!(grid.source_col(1), Some(2));
+        assert_eq!(grid.data.changed_cells, 0);
+        assert_eq!(grid.data.changed_cols, 0);
+        assert_eq!(grid.data.changed_rows, 0);
+        assert_eq!(grid.data.row_diff(0), RowDiff::Same);
+        assert_eq!(grid.data.diff_count, 4);
+        assert_eq!(grid.visible_rows, Vec::<usize>::new()); // Row 0 is no longer changed.
+
+        grid.clear_all_filters();
+        assert_eq!(grid.visible_rows, vec![0, 1]);
+
+        // Hide both one-sided columns -> datasets are completely equal.
+        assert!(grid.set_column_hidden("L_ONLY", true));
+        assert!(grid.set_column_hidden("R_ONLY", true));
+        assert_eq!(grid.visible_cols, vec![0]);
+        assert_eq!(grid.data.hidden_column_count(), 3);
+        assert_eq!(grid.data.visible_column_count(), 1);
+        assert_eq!(grid.data.diff_count, 0);
+        assert_eq!(grid.data.left_only_cols, 0);
+        assert_eq!(grid.data.right_only_cols, 0);
+
+        // Select all & copy only includes visible column (ID).
+        grid.selection.select_all(grid.visible_rows.len(), grid.visible_cols.len());
+        assert_eq!(
+            grid.copy_selected_text(CopyMode::Display, true),
+            Some(("ID\n1\n2".into(), 2))
+        );
+
+        // Live reload preserves still-existing hidden columns and prunes removed ones.
+        let reloaded_left = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(2.)]),
+            ("VAL", vec![Cell::Text("a".into()), Cell::Text("b".into())]),
+        ]);
+        let reloaded_right = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(2.)]),
+            ("VAL", vec![Cell::Text("c".into()), Cell::Text("b".into())]),
+        ]);
+        grid.replace_data(DiffData::build(reloaded_left, reloaded_right));
+        assert!(grid.data.is_upper_hidden("VAL"));
+        assert!(!grid.data.is_upper_hidden("L_ONLY"));
+        assert!(!grid.data.is_upper_hidden("R_ONLY"));
+        assert_eq!(grid.visible_cols, vec![0]);
+        assert_eq!(grid.data.diff_count, 0);
+
+        // Showing all columns restores VAL and recomputes its diff.
+        assert!(grid.show_all_columns());
+        assert_eq!(grid.visible_cols, vec![0, 1]);
+        assert_eq!(grid.data.hidden_column_count(), 0);
+        assert_eq!(grid.data.diff_count, 1);
+        assert_eq!(grid.data.changed_cells, 1);
+        assert_eq!(grid.data.row_diff(0), RowDiff::Changed);
+    }
+
+    #[test]
+    fn aligns_inserted_deleted_and_modified_rows_like_git_diff() {
+        // User's exact scenario: A has [R1, R2, R3], B has [R1, R3].
+        // A's row 2 must be marked LeftOnly, and A's row 3 aligns with B's row 2 as Same.
+        let left = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(2.), Cell::Number(3.)]),
+            ("VAL", vec![Cell::Text("a".into()), Cell::Text("b".into()), Cell::Text("c".into())]),
+        ]);
+        let right = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(3.)]),
+            ("VAL", vec![Cell::Text("a".into()), Cell::Text("c".into())]),
+        ]);
+        let diff = DiffData::build(left, right);
+        assert_eq!(diff.aligned_rows.len(), 3);
+        assert_eq!(diff.aligned_rows[0], AlignedRow { left: Some(0), right: Some(0), diff: RowDiff::Same });
+        assert_eq!(diff.aligned_rows[1], AlignedRow { left: Some(1), right: None, diff: RowDiff::LeftOnly });
+        assert_eq!(diff.aligned_rows[2], AlignedRow { left: Some(2), right: Some(1), diff: RowDiff::Same });
+        assert_eq!(diff.left_only_rows, 1);
+        assert_eq!(diff.right_only_rows, 0);
+        assert_eq!(diff.changed_rows, 0);
+        assert_eq!(diff.changed_cells, 0);
+        assert_eq!(diff.changed_cols, 0);
+        assert_eq!(diff.diff_count, 2); // 1 missing row across 2 shared columns
+        assert_eq!(diff.row_gutter_label(0), "1");
+        assert_eq!(diff.row_gutter_label(1), "2");
+        assert_eq!(diff.row_gutter_label(2), "3/2");
+        assert_eq!(diff.row_detail_label(1), "左第 2 行");
+        assert_eq!(diff.row_detail_label(2), "左第 3 行 / 右第 2 行");
+
+        // Symmetric insertion in B: A has [R1, R3], B has [R1, R2, R3].
+        let diff = DiffData::build(
+            dataset([("ID", vec![Cell::Number(1.), Cell::Number(3.)])]),
+            dataset([("ID", vec![Cell::Number(1.), Cell::Number(2.), Cell::Number(3.)])]),
+        );
+        assert_eq!(diff.aligned_rows[0], AlignedRow { left: Some(0), right: Some(0), diff: RowDiff::Same });
+        assert_eq!(diff.aligned_rows[1], AlignedRow { left: None, right: Some(1), diff: RowDiff::RightOnly });
+        assert_eq!(diff.aligned_rows[2], AlignedRow { left: Some(1), right: Some(2), diff: RowDiff::Same });
+        assert_eq!(diff.row_gutter_label(2), "2/3");
+
+        // Multiple scattered deletions with duplicate rows: [X, Y, X, Z, X] vs [X, X, X].
+        let diff = DiffData::build(
+            dataset([("V", vec![
+                Cell::Text("X".into()),
+                Cell::Text("Y".into()),
+                Cell::Text("X".into()),
+                Cell::Text("Z".into()),
+                Cell::Text("X".into()),
+            ])]),
+            dataset([("V", vec![
+                Cell::Text("X".into()),
+                Cell::Text("X".into()),
+                Cell::Text("X".into()),
+            ])]),
+        );
+        assert_eq!(diff.left_only_rows, 2);
+        assert_eq!(diff.changed_rows, 0);
+        assert_eq!(diff.row_diff(0), RowDiff::Same);
+        assert_eq!(diff.row_diff(1), RowDiff::LeftOnly);
+        assert_eq!(diff.row_diff(2), RowDiff::Same);
+        assert_eq!(diff.row_diff(3), RowDiff::LeftOnly);
+        assert_eq!(diff.row_diff(4), RowDiff::Same);
+
+        // Mixed modification + deletion inside a hunk pairs the most similar row.
+        let diff = DiffData::build(
+            dataset([
+                ("ID", vec![Cell::Number(1.), Cell::Number(2.), Cell::Number(99.), Cell::Number(3.)]),
+                ("VAL", vec![Cell::Text("a".into()), Cell::Text("old".into()), Cell::Text("extra".into()), Cell::Text("c".into())]),
+            ]),
+            dataset([
+                ("ID", vec![Cell::Number(1.), Cell::Number(2.), Cell::Number(3.)]),
+                ("VAL", vec![Cell::Text("a".into()), Cell::Text("new".into()), Cell::Text("c".into())]),
+            ]),
+        );
+        assert_eq!(diff.aligned_rows[0], AlignedRow { left: Some(0), right: Some(0), diff: RowDiff::Same });
+        assert_eq!(diff.aligned_rows[1], AlignedRow { left: Some(1), right: Some(1), diff: RowDiff::Changed });
+        assert_eq!(diff.aligned_rows[2], AlignedRow { left: Some(2), right: None, diff: RowDiff::LeftOnly });
+        assert_eq!(diff.aligned_rows[3], AlignedRow { left: Some(3), right: Some(2), diff: RowDiff::Same });
+        assert_eq!(diff.changed_rows, 1);
+        assert_eq!(diff.left_only_rows, 1);
+
+        // Hiding a differing audit column triggers re-alignment immediately.
+        let mut grid = test_grid(DiffData::build(
+            dataset([
+                ("ID", vec![Cell::Number(1.), Cell::Number(2.), Cell::Number(3.)]),
+                ("AUDIT", vec![Cell::Text("t1".into()), Cell::Text("t2".into()), Cell::Text("t3".into())]),
+            ]),
+            dataset([
+                ("ID", vec![Cell::Number(1.), Cell::Number(3.)]),
+                ("AUDIT", vec![Cell::Text("u1".into()), Cell::Text("u2".into())]),
+            ]),
+        ));
+        assert!(grid.set_column_hidden("AUDIT", true));
+        assert_eq!(grid.data.aligned_rows[0], AlignedRow { left: Some(0), right: Some(0), diff: RowDiff::Same });
+        assert_eq!(grid.data.aligned_rows[1], AlignedRow { left: Some(1), right: None, diff: RowDiff::LeftOnly });
+        assert_eq!(grid.data.aligned_rows[2], AlignedRow { left: Some(2), right: Some(1), diff: RowDiff::Same });
+        assert_eq!(grid.data.changed_rows, 0);
+        assert_eq!(grid.data.left_only_rows, 1);
+
+        // Numeric tolerance alignment matches rows within tolerance as Same.
+        let diff = DiffData::build_with_tolerance(
+            dataset([("X", vec![Cell::Number(1.0), Cell::Number(2.0), Cell::Number(3.0)])]),
+            dataset([("X", vec![Cell::Number(1.0 + 5e-7), Cell::Number(3.0 - 5e-7)])]),
+            1e-6,
+        );
+        assert_eq!(diff.aligned_rows[0], AlignedRow { left: Some(0), right: Some(0), diff: RowDiff::Same });
+        assert_eq!(diff.aligned_rows[1], AlignedRow { left: Some(1), right: None, diff: RowDiff::LeftOnly });
+        assert_eq!(diff.aligned_rows[2], AlignedRow { left: Some(2), right: Some(1), diff: RowDiff::Same });
+        assert_eq!(diff.changed_rows, 0);
+        assert_eq!(diff.left_only_rows, 1);
+    }
+
+    #[test]
+    fn split_panes_project_side_gutters_and_copy_modes_from_shared_core() {
+        let left = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(2.), Cell::Number(3.)]),
+            ("VAL", vec![Cell::Text("a".into()), Cell::Text("b".into()), Cell::Text("old".into())]),
+        ]);
+        let right = dataset([
+            ("ID", vec![Cell::Number(1.), Cell::Number(3.)]),
+            ("VAL", vec![Cell::Text("a".into()), Cell::Text("new".into())]),
+        ]);
+        let core = Rc::new(RefCell::new(GridCore::new(DiffData::build(left, right))));
+        let split_left = Grid::new(
+            core.clone(),
+            GridPane::SplitLeft,
+            Rc::new(|_, _, _, _| {}),
+            Rc::new(|_, _, _, _| {}),
+            Rc::new(|_, _, _| {}),
+        );
+        let split_right = Grid::new(
+            core.clone(),
+            GridPane::SplitRight,
+            Rc::new(|_, _, _, _| {}),
+            Rc::new(|_, _, _, _| {}),
+            Rc::new(|_, _, _| {}),
+        );
+
+        // Side gutters track each dataset's own row numbers with None on filler rows.
+        {
+            let data = &core.borrow().data;
+            assert_eq!(data.row_side_gutter_label(0, GridPane::SplitLeft).as_deref(), Some("1"));
+            assert_eq!(data.row_side_gutter_label(1, GridPane::SplitLeft).as_deref(), Some("2"));
+            assert_eq!(data.row_side_gutter_label(2, GridPane::SplitLeft).as_deref(), Some("3"));
+            assert_eq!(data.row_side_gutter_label(0, GridPane::SplitRight).as_deref(), Some("1"));
+            assert_eq!(data.row_side_gutter_label(1, GridPane::SplitRight), None);
+            assert_eq!(data.row_side_gutter_label(2, GridPane::SplitRight).as_deref(), Some("2"));
+        }
+
+        // Pane default copy modes project left, right, or merged display values from the same selection.
+        assert_eq!(GridPane::Unified.default_copy_mode(), CopyMode::Display);
+        assert_eq!(GridPane::SplitLeft.default_copy_mode(), CopyMode::LeftOnly);
+        assert_eq!(GridPane::SplitRight.default_copy_mode(), CopyMode::RightOnly);
+        core.borrow_mut().selection.select_single(2, 1);
+        assert_eq!(
+            core.borrow().copy_selected_text(GridPane::Unified.default_copy_mode(), false),
+            Some(("old → new".into(), 1))
+        );
+        assert_eq!(
+            core.borrow().copy_selected_text(GridPane::SplitLeft.default_copy_mode(), false),
+            Some(("old".into(), 1))
+        );
+        assert_eq!(
+            core.borrow().copy_selected_text(GridPane::SplitRight.default_copy_mode(), false),
+            Some(("new".into(), 1))
+        );
+
+        // Hiding a column or filtering on shared core immediately updates both split panes.
+        assert!(core.borrow_mut().set_column_hidden("VAL", true));
+        assert_eq!(split_left.core.borrow().visible_cols, vec![0]);
+        assert_eq!(split_right.core.borrow().visible_cols, vec![0]);
+        assert_eq!(split_left.core.borrow().data.changed_rows, 0);
+        assert_eq!(split_right.core.borrow().data.left_only_rows, 1);
+    }
+
+    #[test]
+    fn segmented_thumb_rect_interpolates_variable_width_segments() {
+        let widths = [60.0_f32, 60.0, 88.0];
+        let assert_pair = |actual: (f32, f32), expected: (f32, f32)| {
+            assert!((actual.0 - expected.0).abs() < 1e-4, "x: {} != {}", actual.0, expected.0);
+            assert!((actual.1 - expected.1).abs() < 1e-4, "w: {} != {}", actual.1, expected.1);
+        };
+
+        assert_pair(segmented_thumb_rect(&widths, 2.0, 2.0, 0.0), (2.0, 60.0));
+        assert_pair(segmented_thumb_rect(&widths, 2.0, 2.0, 1.0), (64.0, 60.0));
+        assert_pair(segmented_thumb_rect(&widths, 2.0, 2.0, 2.0), (126.0, 88.0));
+        assert_pair(segmented_thumb_rect(&widths, 2.0, 2.0, 1.5), (95.0, 74.0));
+        assert_pair(segmented_thumb_rect(&widths, 2.0, 2.0, -0.25), (2.0, 60.0));
+        assert_pair(segmented_thumb_rect(&widths, 2.0, 2.0, 2.5), (126.0, 88.0));
+        assert_pair(segmented_thumb_rect(&[], 2.0, 2.0, 0.0), (2.0, 0.0));
+    }
+
+    #[test]
+    fn soft_dark_theme_uses_softer_charcoal_surfaces() {
+        let theme = soft_dark_theme();
+        let c = &theme.colors;
+        assert_eq!(theme.mode, ThemeMode::Dark);
+        assert!(c.background.r > 0.10 && c.background.g > 0.10 && c.background.b > 0.10);
+        assert!(
+            c.sidebar.b < c.background.b
+                && c.background.b < c.card.b
+                && c.card.b < c.popover.b
+                && c.popover.b < c.accent.b
+        );
+        assert!(c.foreground.r > 0.85 && c.foreground.r < 0.95);
     }
 }
