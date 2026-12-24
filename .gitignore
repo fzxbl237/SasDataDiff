@@ -19,3 +19,19 @@ desktop.ini
 
 # Local agent workspace data
 .workbuddy-ai/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Raw AI image drafts (final logo lives in assets/logo.png)
+vibe_images/
+
+# Logo design candidates (final assets: assets/logo.png, assets/icon.ico)
+assets/logos/
+
+# Promo / marketing materials (kept locally only)
+promo/
+
+# Release packaging output
+/dist/

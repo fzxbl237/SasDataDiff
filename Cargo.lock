@@ -5500,6 +5500,7 @@ dependencies = [
 name = "sas-data-diff"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "encoding_rs",
  "gpui-kit",
  "gpuicn",

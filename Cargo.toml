@@ -9,5 +9,8 @@ gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre
 gpuicn = "=0.16.2"
 sas7bdat = "0.10.5"
 
+[build-dependencies]
+embed-resource = "3"
+
 [profile.dev]
 debug = 0
