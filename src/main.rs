@@ -6,7 +6,7 @@ use sas_format::SasFormat;
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     fs::File,
     io::{Read, Write as _},
@@ -44,7 +44,7 @@ use gpui_kit::{
     },
     deferred, div, point, prelude::FluentBuilder as _, px, rgb, size, svg,
 };
-use sas7bdat::{ColumnBuffer, Dataset as SasDataset, DecodeMode, LogicalType};
+use sas7bdat::{ColumnBuffer, ColumnMeta, Dataset as SasDataset, DatasetMetadata, DecodeMode, LogicalType};
 
 #[derive(Debug, PartialEq)]
 enum Cell {
@@ -82,6 +82,8 @@ impl Cell {
 
 #[derive(Default)]
 struct Dataset {
+    metadata: Option<DatasetMetadata>,
+    variables: Vec<ColumnMeta>,
     names: Vec<String>,
     formats: Vec<Option<SasFormat>>,
     columns: Vec<Vec<Cell>>,
@@ -127,6 +129,15 @@ enum GridPane {
 }
 
 impl GridPane {
+    fn for_hit(self, sides: (bool, bool)) -> Self {
+        match (self, sides) {
+            (Self::Unified, _) => Self::Unified,
+            (_, (true, false)) => Self::SplitLeft,
+            (_, (false, true)) => Self::SplitRight,
+            _ => self,
+        }
+    }
+
     fn default_copy_mode(self) -> CopyMode {
         match self {
             Self::Unified => CopyMode::Display,
@@ -143,6 +154,7 @@ struct AlignedRow {
     diff: RowDiff,
 }
 
+#[derive(Clone)]
 struct AlignedColumn {
     name: String,
     left: Option<usize>,
@@ -205,75 +217,20 @@ fn assign_canonical_row_ids(
     left: &Dataset,
     right: &Dataset,
     shared_cols: &[(usize, usize)],
+    left_range: Range<usize>,
+    right_range: Range<usize>,
 ) -> (Vec<u32>, Vec<u32>) {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hasher as _;
-
-    let mut buckets: HashMap<u64, Vec<(bool, usize, u32)>> =
-        HashMap::with_capacity(left.rows.max(right.rows));
-    let mut next_id = 0u32;
-
-    let hash_row = |ds: &Dataset, row: usize, is_left: bool| -> u64 {
-        let mut hasher = DefaultHasher::new();
-        for &(lc, rc) in shared_cols {
-            let col = if is_left { lc } else { rc };
-            hash_cell(&ds.columns[col][row], &mut hasher);
-        }
-        hasher.finish()
-    };
-
-    let mut left_ids = Vec::with_capacity(left.rows);
-    for lr in 0..left.rows {
-        let h = hash_row(left, lr, true);
-        let bucket = buckets.entry(h).or_default();
-        let found = bucket.iter().find_map(|&(is_l, r, id)| {
-            if is_l {
-                let eq = shared_cols
-                    .iter()
-                    .all(|&(lc, _)| cells_equal(&left.columns[lc][lr], &left.columns[lc][r], 0.0));
-                eq.then_some(id)
-            } else {
-                None
-            }
-        });
-        let id = match found {
-            Some(id) => id,
-            None => {
-                let id = next_id;
-                next_id += 1;
-                bucket.push((true, lr, id));
-                id
-            }
-        };
-        left_ids.push(id);
-    }
-
-    let mut right_ids = Vec::with_capacity(right.rows);
-    for rr in 0..right.rows {
-        let h = hash_row(right, rr, false);
-        let bucket = buckets.entry(h).or_default();
-        let found = bucket.iter().find_map(|&(is_l, r, id)| {
-            let eq = if is_l {
-                rows_equal_on(left, right, r, rr, shared_cols, 0.0)
-            } else {
-                shared_cols
-                    .iter()
-                    .all(|&(_, rc)| cells_equal(&right.columns[rc][r], &right.columns[rc][rr], 0.0))
-            };
-            eq.then_some(id)
-        });
-        let id = match found {
-            Some(id) => id,
-            None => {
-                let id = next_id;
-                next_id += 1;
-                bucket.push((false, rr, id));
-                id
-            }
-        };
-        right_ids.push(id);
-    }
-
+    // Both aligners only compare left IDs with right IDs. Unmatched right rows
+    // need no dictionary entries, and RowKey checks equality on hash collisions.
+    let (lc, rc): (Vec<_>, Vec<_>) = shared_cols.iter().copied().unzip();
+    let mut ids = HashMap::with_capacity(left_range.len());
+    let left_ids = left_range.map(|row| {
+        let next = ids.len() as u32;
+        *ids.entry(RowKey { data: left, columns: &lc, row }).or_insert(next)
+    }).collect();
+    let right_ids = right_range.map(|row| {
+        ids.get(&RowKey { data: right, columns: &rc, row }).copied().unwrap_or(u32::MAX)
+    }).collect();
     (left_ids, right_ids)
 }
 
@@ -659,10 +616,22 @@ fn align_rows(
         return out;
     }
 
-    let ids = (tolerance == 0.0).then(|| assign_canonical_row_ids(left, right, shared_cols));
+    // Strip matching ends before allocating hash buckets or queuing individual rows.
+    let common = left.rows.min(right.rows);
+    let prefix = (0..common)
+        .take_while(|&i| rows_equal_on(left, right, i, i, shared_cols, tolerance))
+        .count();
+    let suffix = (0..common - prefix)
+        .take_while(|&i| rows_equal_on(left, right, left.rows - 1 - i, right.rows - 1 - i, shared_cols, tolerance))
+        .count();
+    let left_end = left.rows - suffix;
+    let right_end = right.rows - suffix;
+    let ids = (tolerance == 0.0 && prefix < left_end && prefix < right_end
+        && left_end - prefix <= u32::MAX as usize)
+        .then(|| assign_canonical_row_ids(left, right, shared_cols, prefix..left_end, prefix..right_end));
     let eq = |lr: usize, rr: usize| -> bool {
         if let Some((left_ids, right_ids)) = &ids {
-            left_ids[lr] == right_ids[rr]
+            left_ids[lr - prefix] == right_ids[rr - prefix]
         } else {
             rows_equal_on(left, right, lr, rr, shared_cols, tolerance)
         }
@@ -674,8 +643,11 @@ fn align_rows(
         Hunk(Range<usize>, Range<usize>),
     }
 
-    let mut stack = vec![Work::Range(0..left.rows, 0..right.rows, true)];
+    let mut stack = vec![Work::Range(prefix..left_end, prefix..right_end, true)];
     let mut out = Vec::with_capacity(left.rows.max(right.rows));
+    out.extend((0..prefix).map(|i| AlignedRow {
+        left: Some(i), right: Some(i), diff: RowDiff::Same,
+    }));
 
     while let Some(item) = stack.pop() {
         match item {
@@ -724,11 +696,20 @@ fn align_rows(
                 }
 
                 if try_patience && let Some((left_ids, right_ids)) = &ids {
-                    let anchors = patience_anchors(left_ids, right_ids, l_range.clone(), r_range.clone());
+                    if right_ids[r_range.start - prefix..r_range.end - prefix].iter().all(|&id| id == u32::MAX) {
+                        stack.push(Work::Hunk(l_range, r_range));
+                        continue;
+                    }
+                    let anchors = patience_anchors(
+                        left_ids, right_ids,
+                        l_range.start - prefix..l_range.end - prefix,
+                        r_range.start - prefix..r_range.end - prefix,
+                    );
                     if !anchors.is_empty() {
                         let mut l_end = l_range.end;
                         let mut r_end = r_range.end;
                         for &(al, ar) in anchors.iter().rev() {
+                            let (al, ar) = (al + prefix, ar + prefix);
                             if al + 1 < l_end || ar + 1 < r_end {
                                 stack.push(Work::Range((al + 1)..l_end, (ar + 1)..r_end, true));
                             }
@@ -766,6 +747,9 @@ fn align_rows(
         }
     }
 
+    out.extend((0..suffix).map(|i| AlignedRow {
+        left: Some(left_end + i), right: Some(right_end + i), diff: RowDiff::Same,
+    }));
     out
 }
 
@@ -795,13 +779,259 @@ fn cells_equal(left: &Cell, right: &Cell, tolerance: f64) -> bool {
     }
 }
 
+fn metadata_time(time: SystemTime) -> String {
+    let nanos = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    let sas_seconds = nanos.div_euclid(1_000_000_000) + sas7bdat::SasDateTime::SECONDS_SAS_TO_UNIX as i128;
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let Some(mut text) = SasFormat::from_parts(Some("E8601DT"), 19, 0)
+        .and_then(|fmt| fmt.format_number(sas_seconds as f64)) else {
+        return format!("Unix ns: {nanos}");
+    };
+    if fraction != 0 {
+        let _ = write!(text, ".{fraction:09}");
+    }
+    text.push('Z');
+    text
+}
+
+struct Property {
+    label: &'static str,
+    values: [Option<String>; 2],
+}
+
+impl Property {
+    fn new<T>(label: &'static str, sides: [Option<&T>; 2], get: impl Fn(&T) -> Option<String>) -> Self {
+        Self { label, values: sides.map(|side| side.and_then(&get)) }
+    }
+
+    fn differs(&self) -> bool {
+        self.values[0] != self.values[1]
+    }
+
+    fn matches(&self, needle: &str) -> bool {
+        self.label.to_lowercase().contains(needle)
+            || self.values.iter().flatten().any(|v| v.to_lowercase().contains(needle))
+    }
+}
+
+struct VariableProperties {
+    name: String,
+    present: [bool; 2],
+    fields: Vec<Property>,
+}
+
+impl VariableProperties {
+    fn new(name: &str, sides: [Option<&ColumnMeta>; 2]) -> Self {
+        let fields = vec![
+            Property::new("变量名", sides, |c| Some(c.name.clone())),
+            Property::new("位置", sides, |c| Some((c.index + 1).to_string())),
+            Property::new("类型", sides, |c| Some(if c.logical_type.is_numeric() { "数值型" } else { "字符型" }.into())),
+            Property::new("长度（字节）", sides, |c| Some(c.physical_width.to_string())),
+            Property::new("标签", sides, |c| c.label.clone()),
+            // Keep character and custom formats even when the value formatter cannot render them.
+            Property::new("格式", sides, |c| c.format_spec().map(|spec| {
+                if c.format_digits == 0 { format!("{spec}.") } else { spec }
+            })),
+            Property::new("格式宽度 / 小数位", sides, |c| {
+                (c.format_width != 0 || c.format_digits != 0).then(|| format!("{} / {}", c.format_width, c.format_digits))
+            }),
+            Property::new("偏移（字节）", sides, |c| Some(c.offset.to_string())),
+        ];
+        Self { name: name.to_owned(), present: sides.map(|s| s.is_some()), fields }
+    }
+
+    fn differs(&self) -> bool {
+        self.present[0] != self.present[1] || self.fields.iter().any(Property::differs)
+    }
+}
+
+struct MetadataReport {
+    present: [bool; 2],
+    dataset: Vec<Property>,
+    variables: Vec<VariableProperties>,
+    changed_fields: usize,
+    changed_variables: usize,
+}
+
+impl MetadataReport {
+    fn new(left: &Dataset, right: &Dataset, columns: &[AlignedColumn]) -> Self {
+        use sas7bdat::{CompressionKind, Endianness};
+        let sides = [left.metadata.as_ref(), right.metadata.as_ref()];
+        let present = sides.map(|s| s.is_some());
+        let loaded = [left, right].map(|d| d.metadata.as_ref().map(|_| d));
+        let dataset = vec![
+            Property::new("数据集名称", sides, |m| m.table_name.clone()),
+            Property::new("数据集标签", sides, |m| m.file_label.clone()),
+            Property::new("编码", sides, |m| m.encoding.clone()),
+            Property::new("变量数", loaded, |d| Some(d.names.len().to_string())),
+            Property::new("实际读取行数", loaded, |d| Some(d.rows.to_string())),
+            Property::new("文件头行数（含删除）", sides, |m| Some(m.row_count.to_string())),
+            Property::new("已删除行数", sides, |m| Some(m.deleted_row_count.to_string())),
+            Property::new("行长（字节）", sides, |m| Some(m.row_len.to_string())),
+            Property::new("压缩方式", sides, |m| Some(match m.compression {
+                CompressionKind::None => "无",
+                CompressionKind::Row => "行压缩 (SASYZCRL)",
+                CompressionKind::Binary => "二进制 (SASYZCR2)",
+                CompressionKind::Unknown => "未知",
+            }.into())),
+            Property::new("字节序", sides, |m| Some(match m.endianness {
+                Endianness::Little => "小端", Endianness::Big => "大端",
+            }.into())),
+            Property::new("页大小（字节）", sides, |m| Some(m.page_size.to_string())),
+            Property::new("页数", sides, |m| Some(m.page_count.to_string())),
+            Property::new("创建时间", sides, |m| m.created_at.map(metadata_time)),
+            Property::new("修改时间", sides, |m| m.modified_at.map(metadata_time)),
+        ];
+        let variables: Vec<_> = columns.iter().filter_map(|col| {
+            let pair = [col.left.and_then(|i| left.variables.get(i)), col.right.and_then(|i| right.variables.get(i))];
+            pair.iter().any(Option::is_some).then(|| VariableProperties::new(&col.name, pair))
+        }).collect();
+        let (changed_fields, changed_variables) = if present == [true, true] {
+            (dataset.iter().filter(|p| p.differs()).count(), variables.iter().filter(|v| v.differs()).count())
+        } else {
+            (0, 0)
+        };
+        Self { present, dataset, variables, changed_fields, changed_variables }
+    }
+
+    fn has_changes(&self) -> bool {
+        self.changed_fields > 0 || self.changed_variables > 0
+    }
+}
+
+// Use borrowed, typed cells, never formatted or concatenated strings, for exact keys.
+struct RowKey<'a> {
+    data: &'a Dataset,
+    columns: &'a [usize],
+    row: usize,
+}
+
+impl RowKey<'_> {
+    fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.columns.iter().map(|&col| &self.data.columns[col][self.row])
+    }
+
+    fn has_missing(&self) -> bool {
+        self.cells().any(|cell| match cell {
+            Cell::Missing(_) => true,
+            Cell::Text(text) => text.is_empty(),
+            Cell::Bytes(bytes) => bytes.is_empty(),
+            Cell::Number(_) => false,
+        })
+    }
+}
+
+impl std::hash::Hash for RowKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for cell in self.cells() {
+            hash_cell(cell, state);
+        }
+    }
+}
+
+impl PartialEq for RowKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cells().eq(other.cells())
+    }
+}
+
+// Cell::number normalizes every NaN to a tagged or ordinary SAS missing value.
+impl Eq for RowKey<'_> {}
+
+#[derive(Default)]
+struct KeyGroup {
+    first_left: Option<usize>,
+    extra_left: VecDeque<usize>,
+    right_count: usize,
+}
+
+#[derive(Clone, Default)]
+struct KeyReport {
+    unavailable: Vec<String>,
+    duplicate_groups: [usize; 2],
+    first_repeat: [Option<usize>; 2],
+    missing_rows: [usize; 2],
+}
+
+impl KeyReport {
+    fn record_repeat(&mut self, side: usize, row: usize) {
+        self.duplicate_groups[side] += 1;
+        self.first_repeat[side].get_or_insert(row + 1);
+    }
+
+    fn warning(&self) -> Option<String> {
+        if !self.unavailable.is_empty() {
+            return Some(format!("主键列缺失：{}，已改用自动对齐", self.unavailable.join(" + ")));
+        }
+        let mut parts = Vec::new();
+        let [left, right] = self.duplicate_groups;
+        if left + right > 0 {
+            parts.push(format!("重复键：左 {left} 组 / 右 {right} 组，按出现顺序配对"));
+        }
+        let [left, right] = self.missing_rows;
+        if left + right > 0 {
+            parts.push(format!("含缺失键：左 {left} 行 / 右 {right} 行"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+fn align_by_key(
+    left: &Dataset,
+    right: &Dataset,
+    keys: &[(usize, usize)],
+    report: &mut KeyReport,
+) -> Vec<AlignedRow> {
+    let (lc, rc): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
+    let mut groups = HashMap::<RowKey<'_>, KeyGroup>::with_capacity(left.rows.max(right.rows));
+    let mut rows = Vec::with_capacity(left.rows.max(right.rows));
+    for row in 0..left.rows {
+        let key = RowKey { data: left, columns: &lc, row };
+        report.missing_rows[0] += usize::from(key.has_missing());
+        let group = groups.entry(key).or_default();
+        if group.first_left.is_none() {
+            group.first_left = Some(row);
+        } else {
+            if group.extra_left.is_empty() {
+                report.record_repeat(0, row);
+            }
+            group.extra_left.push_back(row);
+        }
+        rows.push(AlignedRow { left: Some(row), right: None, diff: RowDiff::LeftOnly });
+    }
+    // Preserve left order and append unmatched right rows in their source order.
+    for row in 0..right.rows {
+        let key = RowKey { data: right, columns: &rc, row };
+        report.missing_rows[1] += usize::from(key.has_missing());
+        let group = groups.entry(key).or_default();
+        group.right_count += 1;
+        if group.right_count == 2 {
+            report.record_repeat(1, row);
+        }
+        if let Some(lr) = group.first_left.take().or_else(|| group.extra_left.pop_front()) {
+            rows[lr].right = Some(row);
+        } else {
+            rows.push(AlignedRow { left: None, right: Some(row), diff: RowDiff::RightOnly });
+        }
+    }
+    rows
+}
+
+// Searches share immutable cell buffers and the alignment with the UI.
+#[derive(Clone)]
 struct DiffData {
-    left: Dataset,
-    right: Dataset,
+    left: Arc<Dataset>,
+    right: Arc<Dataset>,
     columns: Vec<AlignedColumn>,
     col_index_by_upper: HashMap<String, usize>,
     hidden_columns: HashSet<String>,
-    aligned_rows: Vec<AlignedRow>,
+    keys: Vec<String>,
+    key_report: KeyReport,
+    properties: Arc<MetadataReport>,
+    aligned_rows: Arc<Vec<AlignedRow>>,
     numeric_tolerance: f64,
     diff_count: usize,
     changed_cells: usize,
@@ -819,7 +1049,19 @@ impl DiffData {
         Self::build_with_tolerance(left, right, 0.0)
     }
 
+    #[cfg(test)]
     fn build_with_tolerance(left: Dataset, right: Dataset, tolerance: f64) -> Self {
+        Self::build_visible(left, right, tolerance, HashSet::new())
+    }
+
+    #[cfg(test)]
+    fn build_visible(left: Dataset, right: Dataset, tolerance: f64, hidden: HashSet<String>) -> Self {
+        Self::build_configured(left, right, tolerance, hidden, Vec::new())
+    }
+
+    fn build_configured(
+        left: Dataset, right: Dataset, tolerance: f64, mut hidden: HashSet<String>, keys: Vec<String>,
+    ) -> Self {
         let mut columns: Vec<_> = left.names.iter().enumerate().map(|(index, name)| {
             AlignedColumn {
                 name: name.clone(),
@@ -851,13 +1093,18 @@ impl DiffData {
             .map(|(index, column)| (column.name.to_ascii_uppercase(), index))
             .collect();
 
+        hidden.retain(|name| col_index_by_upper.contains_key(name));
+        let properties = Arc::new(MetadataReport::new(&left, &right, &columns));
         let mut data = Self {
-            left,
-            right,
+            properties,
+            left: Arc::new(left),
+            right: Arc::new(right),
             columns,
             col_index_by_upper,
-            hidden_columns: HashSet::new(),
-            aligned_rows: Vec::new(),
+            hidden_columns: hidden,
+            keys,
+            key_report: KeyReport::default(),
+            aligned_rows: Arc::default(),
             numeric_tolerance: tolerance.max(0.0),
             diff_count: 0,
             changed_cells: 0,
@@ -868,8 +1115,33 @@ impl DiffData {
             right_only_cols: 0,
             changed_cols: 0,
         };
+        data.align_keys();
         data.recompute_diffs();
         data
+    }
+
+    fn shared_column(&self, upper: &str) -> Option<(usize, usize)> {
+        let column = &self.columns[*self.col_index_by_upper.get(upper)?];
+        Some((column.left?, column.right?))
+    }
+
+    fn align_keys(&mut self) {
+        self.key_report = KeyReport::default();
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut pairs = Vec::with_capacity(self.keys.len());
+        for name in &self.keys {
+            if let Some(pair) = self.shared_column(name) {
+                pairs.push(pair);
+            } else {
+                self.key_report.unavailable.push(name.clone());
+            }
+        }
+        // Never silently weaken a composite key when a refresh drops a column.
+        if self.key_report.unavailable.is_empty() {
+            self.aligned_rows = Arc::new(align_by_key(&self.left, &self.right, &pairs, &mut self.key_report));
+        }
     }
 
     fn is_column_hidden(&self, col_idx: usize) -> bool {
@@ -908,6 +1180,7 @@ impl DiffData {
             (true, true) => "可见列在数值容差内一致",
             (true, false) => "可见列一致",
             (false, true) => "数值容差内一致",
+            (false, false) if self.properties.has_changes() || !self.keys.is_empty() => "数据值一致",
             (false, false) => "完全一致",
         })
     }
@@ -927,12 +1200,16 @@ impl DiffData {
         changed
     }
 
-    fn set_hidden_columns(&mut self, mut hidden: HashSet<String>) {
+    fn configure(&mut self, mut hidden: HashSet<String>, keys: Vec<String>) {
         hidden.retain(|upper| self.col_index_by_upper.contains_key(upper));
-        if self.hidden_columns == hidden {
+        if self.hidden_columns == hidden && self.keys == keys {
             return;
         }
         self.hidden_columns = hidden;
+        if self.keys != keys {
+            self.keys = keys;
+            self.align_keys();
+        }
         self.recompute_diffs();
     }
 
@@ -970,16 +1247,29 @@ impl DiffData {
             })
             .collect();
 
-        self.aligned_rows = align_rows(&self.left, &self.right, &shared_visible_cols, tolerance);
+        if self.keys.is_empty() || !self.key_report.unavailable.is_empty() {
+            self.aligned_rows = Arc::new(align_rows(&self.left, &self.right, &shared_visible_cols, tolerance));
+        } else {
+            // Pairing by key is invariant under changes to tolerance and column visibility.
+            for row in Arc::make_mut(&mut self.aligned_rows) {
+                if let (Some(lr), Some(rr)) = (row.left, row.right) {
+                    row.diff = if rows_equal_on(&self.left, &self.right, lr, rr, &shared_visible_cols, tolerance) {
+                        RowDiff::Same
+                    } else {
+                        RowDiff::Changed
+                    };
+                }
+            }
+        }
 
         let mut left_only_rows = 0;
         let mut right_only_rows = 0;
-        let mut changed_rows = 0;
-        for row in &self.aligned_rows {
+        let mut changed_pairs = Vec::new();
+        for row in self.aligned_rows.iter() {
             match row.diff {
                 RowDiff::LeftOnly => left_only_rows += 1,
                 RowDiff::RightOnly => right_only_rows += 1,
-                RowDiff::Changed => changed_rows += 1,
+                RowDiff::Changed => changed_pairs.push((row.left.unwrap(), row.right.unwrap())),
                 RowDiff::Same => {}
             }
         }
@@ -1000,21 +1290,10 @@ impl DiffData {
                 (Some(left_ix), Some(right_ix)) => {
                     let left_col = &self.left.columns[left_ix];
                     let right_col = &self.right.columns[right_ix];
-                    let mut changed_on_common = 0;
-                    let mut one_sided_cells = 0;
-                    for aligned in &self.aligned_rows {
-                        match (aligned.left, aligned.right) {
-                            (Some(lr), Some(rr)) => {
-                                if !cells_equal(&left_col[lr], &right_col[rr], tolerance) {
-                                    changed_on_common += 1;
-                                }
-                            }
-                            (Some(_), None) | (None, Some(_)) => {
-                                one_sided_cells += 1;
-                            }
-                            (None, None) => {}
-                        }
-                    }
+                    // Alignment has already verified every common cell in Same rows.
+                    let changed_on_common = changed_pairs.iter()
+                        .filter(|&&(lr, rr)| !cells_equal(&left_col[lr], &right_col[rr], tolerance))
+                        .count();
                     column.changed_cells = changed_on_common;
                     column.diff = if changed_on_common > 0 {
                         changed_cols += 1;
@@ -1023,7 +1302,7 @@ impl DiffData {
                         ColumnDiff::Same
                     };
                     changed_cells += changed_on_common;
-                    diff_count += changed_on_common + one_sided_cells;
+                    diff_count += changed_on_common + left_only_rows + right_only_rows;
                 }
                 (Some(_), None) => {
                     column.diff = ColumnDiff::LeftOnly;
@@ -1048,7 +1327,7 @@ impl DiffData {
         self.changed_cells = changed_cells;
         self.left_only_rows = left_only_rows;
         self.right_only_rows = right_only_rows;
-        self.changed_rows = changed_rows;
+        self.changed_rows = changed_pairs.len();
         self.left_only_cols = left_only_cols;
         self.right_only_cols = right_only_cols;
         self.changed_cols = changed_cols;
@@ -1130,9 +1409,23 @@ impl DiffData {
     }
 
     fn formatted_pair(&self, row: usize, column: usize) -> (Option<String>, Option<String>) {
-        let (left, right) = self.cells(row, column);
+        self.formatted_for(row, column, self.cell_diff(row, column), None)
+    }
+
+    fn formatted_for(&self, row: usize, column: usize, diff: CellDiff, pane: Option<GridPane>)
+        -> (Option<String>, Option<String>)
+    {
+        let (mut left, mut right) = self.cells(row, column);
         let (left_fmt, right_fmt) = self.column_formats(column);
-        let diff = self.cell_diff(row, column);
+        // Changed numbers need both formatted values to disambiguate rounding.
+        if !(diff == CellDiff::Changed && matches!((left, right), (Some(Cell::Number(_)), Some(Cell::Number(_))))) {
+            match pane {
+                Some(GridPane::SplitLeft) => right = None,
+                Some(GridPane::SplitRight) => left = None,
+                Some(GridPane::Unified) if diff == CellDiff::Same => right = None,
+                _ => {}
+            }
+        }
         let mut left_str = left.map(|cell| {
             let fmt = if diff == CellDiff::Same {
                 left_fmt.or(right_fmt)
@@ -1158,6 +1451,35 @@ impl DiffData {
             right_str = Some(format!("{rs} ({b})"));
         }
         (left_str, right_str)
+    }
+
+    fn search_sides(&self, row: usize, col: usize, needle: &str) -> (bool, bool) {
+        let contains = |s: &str| {
+            if s.is_ascii() && needle.len() <= 32 {
+                s.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            } else {
+                s.to_lowercase().contains(needle)
+            }
+        };
+        // Text is already in display form. Avoid cloning it for every keystroke.
+        let (left, right) = self.cells(row, col);
+        if matches!(left, None | Some(Cell::Text(_))) && matches!(right, None | Some(Cell::Text(_))) {
+            let matches_text = |cell: Option<&Cell>| matches!(cell, Some(Cell::Text(s)) if contains(s));
+            let l = matches_text(left);
+            return (l, if left == right { l } else { matches_text(right) });
+        }
+        if let (Some(Cell::Number(a)), Some(Cell::Number(b))) = (left, right)
+            && a.to_bits() == b.to_bits()
+        {
+            let (lf, rf) = self.column_formats(col);
+            if lf.is_none() || rf.is_none() || lf == rf {
+                let hit = contains(&Self::format_cell_value(&Cell::Number(*a), lf.or(rf)));
+                return (hit, hit);
+            }
+        }
+        let (left, right) = self.formatted_pair(row, col);
+        let l = left.as_deref().is_some_and(contains);
+        (l, if left == right { l } else { right.as_deref().is_some_and(contains) })
     }
 
     fn filter_cell_value(&self, row: usize, column: usize) -> String {
@@ -2040,20 +2362,27 @@ impl CellSelection {
                 .count();
             return rect.area().saturating_sub(removed);
         }
-        let rects = self.clamped_rects(rows, cols);
-        if rects.is_empty() {
-            return 0;
-        }
-        let (sel_rows, sel_cols) = self.indices_from_rects(&rects);
+        // The status bar asks on every render. Within a band between two row
+        // edges the union of selected column intervals has constant width.
+        let mut rects = self.clamped_rects(rows, cols);
+        rects.sort_unstable_by_key(|r| r.start_col);
+        let mut edges: Vec<_> = rects.iter().flat_map(|r| [r.start_row, r.end_row + 1]).collect();
+        edges.sort_unstable();
+        edges.dedup();
         let mut count = 0;
-        for &r in &sel_rows {
-            for &c in &sel_cols {
-                if self.is_selected(r, c) {
-                    count += 1;
+        for band in edges.windows(2) {
+            let mut end = 0;
+            for r in &rects {
+                if r.start_row <= band[0] && band[0] <= r.end_row && r.end_col >= end {
+                    count += (band[1] - band[0]) * (r.end_col + 1 - end.max(r.start_col));
+                    end = r.end_col + 1;
                 }
             }
         }
-        count
+        count - self.excluded.iter().filter(|&&(row, col)| {
+            !self.active_rect.is_some_and(|r| r.contains(row, col))
+                && rects.iter().any(|r| r.contains(row, col))
+        }).count()
     }
 
     fn has_selection(&self, rows: usize, cols: usize) -> bool {
@@ -2088,6 +2417,16 @@ impl CellSelection {
         })
     }
 
+    fn selected_columns(&self, rows: usize, cols: usize) -> Vec<usize> {
+        let rects = self.clamped_rects(rows, cols);
+        (0..cols).filter(|&c| {
+            rects.iter().any(|r| r.start_col <= c && c <= r.end_col && (
+                r.end_row - r.start_row >= self.excluded.len()
+                    || (r.start_row..=r.end_row).any(|row| self.is_selected(row, c))
+            ))
+        }).collect()
+    }
+
     fn indices_from_rects(&self, rects: &[CellRect]) -> (Vec<usize>, Vec<usize>) {
         let mut row_ranges: Vec<(usize, usize)> =
             rects.iter().map(|r| (r.start_row, r.end_row)).collect();
@@ -2100,20 +2439,12 @@ impl CellSelection {
             }
         }
 
-        let mut col_ranges: Vec<(usize, usize)> =
-            rects.iter().map(|r| (r.start_col, r.end_col)).collect();
-        col_ranges.sort_unstable();
-        let mut cols = Vec::new();
-        for (start, end) in col_ranges {
-            let next_start = cols.last().map_or(start, |&last: &usize| start.max(last + 1));
-            if next_start <= end {
-                cols.extend(next_start..=end);
-            }
+        let col_count = rects.iter().map(|r| r.end_col + 1).max().unwrap_or(0);
+        let row_count = rows.last().map_or(0, |last| last + 1);
+        if !self.excluded.is_empty() {
+            rows.retain(|&r| self.row_has_selection(r, col_count));
         }
-
-        rows.retain(|&r| cols.iter().any(|&c| self.is_selected(r, c)));
-        cols.retain(|&c| rows.iter().any(|&r| self.is_selected(r, c)));
-        (rows, cols)
+        (rows, self.selected_columns(row_count, col_count))
     }
 
     fn selected_indices(&self, rows: usize, cols: usize) -> (Vec<usize>, Vec<usize>) {
@@ -2153,29 +2484,247 @@ type FilterOpenHandler = Rc<dyn Fn(FilterKey, Point<Pixels>, &mut Window, &mut G
 type CellMenuOpenHandler = Rc<dyn Fn(GridPane, Point<Pixels>, &mut Window, &mut GpuiApp)>;
 type HideColumnHandler = Rc<dyn Fn(String, &mut Window, &mut GpuiApp)>;
 
+// Row-major view positions, compressed to one entry per nonempty 64-cell block.
+// The cumulative count supports both jumping and displaying the current ordinal.
+#[derive(Default)]
+struct CellHits {
+    // Uniform full grids need neither bitmaps nor binary searches.
+    uniform: Option<(bool, bool)>,
+    blocks: Vec<HitBlock>,
+    len: usize,
+}
+
+struct HitBlock {
+    word: usize,
+    before: usize,
+    left: u64,
+    right: u64,
+}
+
+impl CellHits {
+    fn full(len: usize, sides: (bool, bool)) -> Self {
+        Self { uniform: Some(sides), blocks: Vec::new(), len }
+    }
+
+    fn push(&mut self, pos: usize, (left, right): (bool, bool)) {
+        if !left && !right {
+            return;
+        }
+        debug_assert!(self.uniform.is_none());
+        let word = pos / 64;
+        if self.blocks.last().is_none_or(|b| b.word != word) {
+            self.blocks.push(HitBlock { word, before: self.len, left: 0, right: 0 });
+        }
+        let block = self.blocks.last_mut().unwrap();
+        let bit = 1u64 << (pos % 64);
+        debug_assert_eq!((block.left | block.right) & bit, 0);
+        if left { block.left |= bit; }
+        if right { block.right |= bit; }
+        self.len += 1;
+    }
+
+    // Number of hits strictly before this position, and which sides match here.
+    fn lookup(&self, pos: usize) -> (usize, (bool, bool)) {
+        if let Some(sides) = self.uniform {
+            return if pos < self.len { (pos, sides) } else { (self.len, (false, false)) };
+        }
+        let word = pos / 64;
+        let i = self.blocks.partition_point(|b| b.word < word);
+        let Some(block) = self.blocks.get(i) else { return (self.len, (false, false)) };
+        if block.word != word {
+            return (block.before, (false, false));
+        }
+        let bit = 1u64 << (pos % 64);
+        let before = ((block.left | block.right) & (bit - 1)).count_ones() as usize;
+        (block.before + before, (block.left & bit != 0, block.right & bit != 0))
+    }
+
+    fn ordinal(&self, pos: Option<usize>) -> usize {
+        let Some(pos) = pos else { return 0 };
+        let (before, (left, right)) = self.lookup(pos);
+        if left || right { before + 1 } else { 0 }
+    }
+
+    fn neighbor(&self, pos: Option<usize>, back: bool) -> Option<(usize, (bool, bool))> {
+        if self.len == 0 {
+            return None;
+        }
+        let rank = match pos {
+            None => if back { self.len - 1 } else { 0 },
+            Some(pos) => {
+                let (before, (l, r)) = self.lookup(pos);
+                if back {
+                    before.checked_sub(1).unwrap_or(self.len - 1)
+                } else {
+                    (before + usize::from(l || r)) % self.len
+                }
+            }
+        };
+        if let Some(sides) = self.uniform {
+            return Some((rank, sides));
+        }
+        let i = self.blocks.partition_point(|b| b.before <= rank) - 1;
+        let block = &self.blocks[i];
+        let mut bits = block.left | block.right;
+        for _ in block.before..rank {
+            bits &= bits - 1;
+        }
+        let offset = bits.trailing_zeros() as usize;
+        let bit = 1u64 << offset;
+        Some((block.word * 64 + offset, (block.left & bit != 0, block.right & bit != 0)))
+    }
+}
+
+// View positions refer to aligned rows, not raw SAS observations. Keep a
+// shared snapshot for search/export, but don't allocate an identity vector.
+#[derive(Debug)]
+enum ViewRows {
+    All(usize),
+    Filtered(Vec<usize>),
+}
+
+impl ViewRows {
+    fn len(&self) -> usize {
+        match self { Self::All(n) => *n, Self::Filtered(rows) => rows.len() }
+    }
+
+    fn is_empty(&self) -> bool { self.len() == 0 }
+
+    fn get(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::All(n) => (index < *n).then_some(index),
+            Self::Filtered(rows) => rows.get(index).copied(),
+        }
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        (0..self.len()).map(|i| match self { Self::All(_) => i, Self::Filtered(rows) => rows[i] })
+    }
+}
+
+struct SearchSnapshot {
+    data: DiffData,
+    rows: Arc<ViewRows>,
+    cols: Vec<usize>,
+}
+
+impl SearchSnapshot {
+    fn search(&self, query: &str, cancelled: impl Fn() -> bool) -> Option<CellHits> {
+        let needle = query.trim().to_lowercase();
+        let mut hits = CellHits::default();
+        if needle.is_empty() || self.cols.is_empty() {
+            return Some(hits);
+        }
+        for (vr, row) in self.rows.iter().enumerate() {
+            for (vc, &col) in self.cols.iter().enumerate() {
+                let pos = vr * self.cols.len() + vc;
+                if pos % 1024 == 0 && cancelled() {
+                    return None;
+                }
+                hits.push(pos, self.data.search_sides(row, col, &needle));
+            }
+        }
+        Some(hits)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Navigation {
+    Difference,
+    Search,
+}
+
+// Share large filter sets with a refresh worker without retaining the old datasets.
+type ColumnFilters = HashMap<FilterKey, Arc<HashSet<String>>>;
+
+#[derive(Clone, Default)]
+struct ViewOptions {
+    keys: Vec<String>,
+    hidden: HashSet<String>,
+    filters: ColumnFilters,
+    only_diffs: bool,
+}
+
 struct GridCore {
     data: DiffData,
-    visible_rows: Vec<usize>,
+    only_diffs: bool,
+    differences: CellHits,
+    matches: CellHits,
+    visible_rows: Arc<ViewRows>,
     visible_cols: Vec<usize>,
     /// Lowercased values. An absent key accepts all rows; an empty set accepts none.
-    filters: HashMap<FilterKey, HashSet<String>>,
+    filters: ColumnFilters,
     open_filter_key: Option<FilterKey>,
     selection: CellSelection,
 }
 
 impl GridCore {
-    fn new(data: DiffData) -> Self {
-        let visible_rows = (0..data.rows()).collect();
+    fn new(data: DiffData, filters: ColumnFilters, only_diffs: bool) -> Self {
         let visible_cols = (0..data.columns.len())
             .filter(|&i| !data.is_column_hidden(i))
             .collect();
-        Self {
+        let mut core = Self {
             data,
-            visible_rows,
+            only_diffs,
+            differences: CellHits::default(),
+            matches: CellHits::default(),
+            visible_rows: Arc::new(ViewRows::All(0)),
             visible_cols,
-            filters: HashMap::new(),
+            filters,
             open_filter_key: None,
             selection: CellSelection::default(),
+        };
+        core.retain_visible_filters();
+        core.rebuild_view();
+        core
+    }
+
+    fn view_options(&self) -> ViewOptions {
+        ViewOptions {
+            keys: self.data.keys.clone(),
+            hidden: self.data.hidden_columns.clone(),
+            filters: self.filters.clone(),
+            only_diffs: self.only_diffs,
+        }
+    }
+
+    fn search_snapshot(&self) -> SearchSnapshot {
+        SearchSnapshot {
+            data: self.data.clone(),
+            rows: self.visible_rows.clone(),
+            cols: self.visible_cols.clone(),
+        }
+    }
+
+    fn focus_position(&self) -> Option<usize> {
+        let (row, col) = self.selection.focus?;
+        self.selection.is_selected(row, col).then_some(row * self.visible_cols.len() + col)
+    }
+
+    fn navigate(&mut self, target: Navigation, back: bool, pane: GridPane) -> Option<GridPane> {
+        let hits = match target {
+            Navigation::Difference => &self.differences,
+            Navigation::Search => &self.matches,
+        };
+        let (pos, sides) = hits.neighbor(self.focus_position(), back)?;
+        let cols = self.visible_cols.len();
+        self.selection.select_single(pos / cols, pos % cols);
+        Some(pane.for_hit(sides))
+    }
+
+    fn split_pane_for_focus(&self) -> GridPane {
+        let Some(pos) = self.focus_position() else { return GridPane::SplitLeft };
+        let (_, sides) = self.matches.lookup(pos);
+        let sides = if sides == (false, false) { self.differences.lookup(pos).1 } else { sides };
+        GridPane::SplitLeft.for_hit(sides)
+    }
+
+    fn toggle_only_diffs(&mut self) {
+        self.only_diffs = !self.only_diffs;
+        self.selection.clear();
+        // When every source row differs, neither filters nor view positions change.
+        if !self.all_rows_differ() {
+            self.rebuild_view();
         }
     }
 
@@ -2230,9 +2779,7 @@ impl GridCore {
     }
 
     fn hide_selected_columns(&mut self) -> usize {
-        let (_, sel_cols) = self
-            .selection
-            .selected_indices(self.visible_rows.len(), self.visible_cols.len());
+        let sel_cols = self.selection.selected_columns(self.visible_rows.len(), self.visible_cols.len());
         let uppers: Vec<String> = sel_cols
             .into_iter()
             .filter_map(|vc| {
@@ -2268,8 +2815,7 @@ impl GridCore {
 
     fn selected_column_count(&self) -> usize {
         self.selection
-            .selected_indices(self.visible_rows.len(), self.visible_cols.len())
-            .1
+            .selected_columns(self.visible_rows.len(), self.visible_cols.len())
             .len()
     }
 
@@ -2386,10 +2932,31 @@ impl GridCore {
     }
 
     fn source_row(&self, view_row: usize) -> Option<usize> {
-        self.visible_rows.get(view_row).copied()
+        self.visible_rows.get(view_row)
+    }
+
+    fn all_rows_differ(&self) -> bool {
+        let data = &self.data;
+        let same = data.rows() - data.changed_rows - data.left_only_rows - data.right_only_rows;
+        (same == 0 || self.row_has_difference(RowDiff::Same))
+            && (data.left_only_rows == 0 || self.row_has_difference(RowDiff::LeftOnly))
+            && (data.right_only_rows == 0 || self.row_has_difference(RowDiff::RightOnly))
+    }
+
+    fn row_has_difference(&self, diff: RowDiff) -> bool {
+        // A one-sided column can differ even when all shared values agree.
+        match diff {
+            RowDiff::Same => self.data.left_only_cols + self.data.right_only_cols > 0,
+            RowDiff::LeftOnly => self.visible_cols.len() > self.data.right_only_cols,
+            RowDiff::RightOnly => self.visible_cols.len() > self.data.left_only_cols,
+            RowDiff::Changed => true,
+        }
     }
 
     fn row_passes(&self, source_row: usize, skip: Option<&FilterKey>) -> bool {
+        if self.only_diffs && !self.row_has_difference(self.data.row_diff(source_row)) {
+            return false;
+        }
         for (key, values) in &self.filters {
             if skip == Some(key) {
                 continue;
@@ -2408,10 +2975,54 @@ impl GridCore {
     }
 
     fn rebuild_view(&mut self) {
-        self.visible_rows = (0..self.data.rows())
-            .filter(|&row| self.row_passes(row, None))
-            .collect();
+        self.matches = CellHits::default();
+        self.visible_rows = Arc::new(if self.filters.is_empty() && (!self.only_diffs || self.all_rows_differ()) {
+            ViewRows::All(self.data.rows())
+        } else if (self.only_diffs && self.data.diff_count == 0) || self.filters.values().any(|set| set.is_empty()) {
+            ViewRows::All(0)
+        } else {
+            ViewRows::Filtered((0..self.data.rows()).filter(|&row| self.row_passes(row, None)).collect())
+        });
         self.selection.clamp(self.visible_rows.len(), self.visible_cols.len());
+        self.differences = self.index_differences();
+    }
+
+    fn index_differences(&self) -> CellHits {
+        let mut hits = CellHits::default();
+        if self.data.diff_count == 0 || self.visible_rows.is_empty() {
+            return hits;
+        }
+        let len = self.visible_rows.len() * self.visible_cols.len();
+        if self.data.changed_cells == self.data.rows() * self.visible_cols.len() {
+            return CellHits::full(len, (true, true));
+        }
+        if (self.data.right.rows == 0 && self.data.right_only_cols == 0)
+            || (self.data.left.rows == 0 && self.data.left_only_cols == 0)
+        {
+            return CellHits::full(len, (self.data.right.rows == 0, self.data.left.rows == 0));
+        }
+        let cols: Vec<_> = self.visible_cols.iter().copied().enumerate().collect();
+        let changed: Vec<_> = cols.iter().copied()
+            .filter(|&(_, sc)| self.data.columns[sc].diff != ColumnDiff::Same).collect();
+        let one_sided: Vec<_> = changed.iter().copied()
+            .filter(|&(_, sc)| self.data.columns[sc].diff != ColumnDiff::Changed).collect();
+        for (vr, sr) in self.visible_rows.iter().enumerate() {
+            let candidates = match self.data.row_diff(sr) {
+                RowDiff::Same => &one_sided,
+                RowDiff::Changed => &changed,
+                RowDiff::LeftOnly | RowDiff::RightOnly => &cols,
+            };
+            for &(vc, sc) in candidates {
+                let sides = match self.data.cell_diff(sr, sc) {
+                    CellDiff::Same => continue,
+                    CellDiff::LeftOnly => (true, false),
+                    CellDiff::RightOnly => (false, true),
+                    CellDiff::Changed => (true, true),
+                };
+                hits.push(vr * cols.len() + vc, sides);
+            }
+        }
+        hits
     }
 
     fn filter_options(&self, key: &FilterKey) -> Vec<FilterOption> {
@@ -2470,7 +3081,7 @@ impl GridCore {
         if !had_search && total_options > 0 && selected.len() == total_options {
             self.filters.remove(&key);
         } else {
-            self.filters.insert(key, selected);
+            self.filters.insert(key, Arc::new(selected));
         }
         self.selection.clear();
         self.rebuild_view();
@@ -2494,11 +3105,31 @@ impl GridCore {
         self.rebuild_view();
     }
 
+    fn install_refresh(&mut self, prepared: Self, original: &ViewOptions) {
+        // Edits made while the worker was reading the files take precedence.
+        if self.only_diffs == original.only_diffs && self.filters == original.filters
+            && self.data.hidden_columns == original.hidden && self.data.keys == original.keys
+        {
+            *self = prepared;
+        } else {
+            if self.data.keys == original.keys {
+                self.data.keys = prepared.data.keys.clone();
+            }
+            self.replace_data(prepared.data);
+        }
+    }
+
     fn replace_data(&mut self, mut data: DiffData) {
         let prev_hidden = std::mem::take(&mut self.data.hidden_columns);
-        data.set_hidden_columns(prev_hidden);
+        data.configure(prev_hidden, std::mem::take(&mut self.data.keys));
         self.data = data;
         self.selection.clear();
+        self.retain_visible_filters();
+        self.rebuild_visible_cols();
+        self.rebuild_view();
+    }
+
+    fn retain_visible_filters(&mut self) {
         self.filters.retain(|key, _| match key {
             FilterKey::RowStatus => true,
             FilterKey::Column(upper) => {
@@ -2506,8 +3137,6 @@ impl GridCore {
                     && !self.data.is_upper_hidden(upper)
             }
         });
-        self.rebuild_visible_cols();
-        self.rebuild_view();
     }
 }
 
@@ -3014,7 +3643,7 @@ impl TableDelegate for Grid {
         }
 
         let data_col = col - 1;
-        let (is_selected, edges, left, right, cell_diff) = {
+        let (is_selected, edges, left, right, cell_diff, search_hit) = {
             let core = self.core.borrow();
             let Some(row) = core.source_row(view_row) else {
                 return div().into_any_element();
@@ -3036,9 +3665,15 @@ impl TableDelegate for Grid {
             } else {
                 (false, false, false, false)
             };
-            let (left, right) = core.data.formatted_pair(row, source_col);
             let cell_diff = core.data.cell_diff(row, source_col);
-            (is_selected, edges, left, right, cell_diff)
+            let (left, right) = core.data.formatted_for(row, source_col, cell_diff, Some(pane));
+            let (_, (l, r)) = core.matches.lookup(view_row * data_cols + data_col);
+            let search_hit = match pane {
+                GridPane::Unified => l || r,
+                GridPane::SplitLeft => l,
+                GridPane::SplitRight => r,
+            };
+            (is_selected, edges, left, right, cell_diff, search_hit)
         };
         let (top_edge, bottom_edge, left_edge, right_edge) = edges;
         let is_focus = self.table_focus_cell == Some((view_row, data_col)) && is_selected;
@@ -3154,6 +3789,11 @@ impl TableDelegate for Grid {
 
         cell_div
             .relative()
+            .when(search_hit, |el| {
+                el.child(div().absolute().inset_0()
+                    .bg(rgb(0xfbbf24).opacity(if is_dark { 0.22 } else { 0.18 }))
+                    .border_b(px(3.)).border_color(rgb(0xd99a12)))
+            })
             .when(is_selected, |el| {
                 let mut overlay = div().absolute().inset_0().border_color(colors.info);
                 if !is_focus {
@@ -3236,7 +3876,9 @@ impl TableDelegate for Grid {
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let message = {
             let core = self.core.borrow();
-            if core.data.rows() > 0 && core.active_filter_count() > 0 {
+            if core.only_diffs && core.data.rows() > 0 {
+                "当前范围没有差异单元格，关闭「只看差异」可查看全部匹配行"
+            } else if core.data.rows() > 0 && core.active_filter_count() > 0 {
                 "当前筛选条件无匹配数据行"
             } else {
                 "两个数据集均无数据行"
@@ -3270,6 +3912,17 @@ impl FileSide {
     fn selected(&self, cx: &GpuiApp) -> Option<&PathBuf> {
         let index = self.select.read(cx).value()?.parse::<usize>().ok()?;
         self.files.get(index)
+    }
+
+    fn set_folder(&mut self, dir: Option<PathBuf>, files: Vec<PathBuf>, window: &mut Window, cx: &mut GpuiApp) {
+        self.dir = dir;
+        self.files = files;
+        self.select.update(cx, |select, cx| {
+            select.set_value(None, window, cx);
+            select.set_items(self.files.iter().enumerate().map(|(i, path)| {
+                SelectItem::new(i.to_string(), file_name(path))
+            }), cx);
+        });
     }
 }
 
@@ -3867,6 +4520,21 @@ impl GridViews {
         }
     }
 
+    fn reveal(&self, mode: DiffViewMode, pane: GridPane, row: usize, col: usize, cx: &mut GpuiApp) {
+        self.sync_focus_for(mode, pane, cx);
+        let scroll = |table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>| {
+            table.scroll_to_row(row, cx);
+            table.scroll_to_col(col + 1, cx); // Column zero is the fixed row gutter.
+        };
+        match mode {
+            DiffViewMode::Unified => self.unified.update(cx, scroll),
+            DiffViewMode::Split => {
+                self.split_left.update(cx, scroll);
+                self.split_right.update(cx, scroll);
+            }
+        }
+    }
+
     fn active_table(&self, mode: DiffViewMode, active_pane: GridPane) -> &Entity<TableState<Grid>> {
         match mode {
             DiffViewMode::Unified => &self.unified,
@@ -3909,26 +4577,835 @@ struct CellContextMenu {
     has_right: bool,
 }
 
+enum ChooserMode {
+    Visibility,
+    Keys(Vec<String>),
+    Metadata { variables: bool, differences: bool },
+    Batch { issues_only: bool, use_keys: bool },
+}
+
 struct ColumnChooserPopup {
+    mode: ChooserMode,
+    page: usize,
     anchor: Point<Pixels>,
     search: String,
     search_input: Entity<InputState>,
     scroll_handle: ScrollHandle,
 }
 
+#[derive(Default)]
+struct CompareState {
+    generation: u64,
+    // None means idle; an empty list is a pending switch to automatic alignment.
+    pending_keys: Option<Vec<String>>,
+    reading_files: bool,
+}
+
+impl CompareState {
+    fn running(&self) -> bool {
+        self.pending_keys.is_some()
+    }
+
+    fn keys<'a>(&'a self, installed: &'a [String]) -> &'a [String] {
+        self.pending_keys.as_deref().unwrap_or(installed)
+    }
+
+    fn begin(&mut self, edit: Option<Vec<String>>, installed: &[String]) -> u64 {
+        self.generation += 1;
+        // A key edit may reuse the grid unless it supersedes a file refresh.
+        self.reading_files = edit.is_none() || (self.running() && self.reading_files);
+        self.pending_keys = Some(edit.unwrap_or_else(|| self.keys(installed).to_vec()));
+        self.generation
+    }
+
+    fn finish(&mut self, generation: u64) -> bool {
+        self.generation == generation && self.pending_keys.take().is_some()
+    }
+}
+
+#[derive(Clone, Default)]
+struct BatchOptions {
+    tolerance: f64,
+    keys: Vec<String>,
+}
+
+#[derive(Default)]
+struct BatchState {
+    task: Option<Task<()>>,
+    options: BatchOptions,
+    results: Vec<Arc<BatchResult>>,
+    total: usize,
+    message: String,
+}
+
+impl BatchState {
+    fn complete(&self) -> bool {
+        self.task.is_none() && self.total > 0 && self.results.len() == self.total
+    }
+}
+
+struct BatchPair {
+    paths: [Option<PathBuf>; 2],
+    ambiguous: bool,
+}
+
+impl BatchPair {
+    fn name(&self) -> String {
+        self.paths.iter().flatten().next().map(|p| file_name(p)).unwrap_or_default()
+    }
+
+    fn stamps(&self) -> [Option<FileStamp>; 2] {
+        self.paths.each_ref().map(|p| p.as_deref().and_then(file_stamp))
+    }
+
+    fn compare(&self, options: &BatchOptions) -> Result<DiffData, String> {
+        let [Some(left), Some(right)] = &self.paths else { return Err("缺少配对文件".into()) };
+        let left = load_dataset(left).map_err(|e| format!("左侧：{e}"))?;
+        let right = load_dataset(right).map_err(|e| format!("右侧：{e}"))?;
+        Ok(DiffData::build_configured(left, right, options.tolerance, HashSet::new(), options.keys.clone()))
+    }
+}
+
+// Retain counts and property differences, not the datasets for an entire directory.
+#[derive(Debug, PartialEq, Eq)]
+struct ComparisonStats {
+    rows: [usize; 2],
+    cols: [usize; 2],
+    changed_rows: usize,
+    extra_rows: [usize; 2],
+    extra_cols: [usize; 2],
+    changed_cells: usize,
+    diff_count: usize,
+    fields: usize,
+    variables: usize,
+    properties: Vec<[String; 4]>,
+    warning: String,
+    status: &'static str,
+}
+
+impl ComparisonStats {
+    fn from_data(data: &DiffData) -> Self {
+        let report = &data.properties;
+        let mut properties = Vec::new();
+        if report.present == [true, true] {
+            let mut add = |name: &str, present: [bool; 2], fields: &[Property]| {
+                for p in fields.iter().filter(|p| present != [true, true] || p.differs()) {
+                    let value = |i: usize| match (&p.values[i], present[i]) {
+                        (_, false) => "[不存在]".to_owned(),
+                        (None, true) => "[未设置]".to_owned(),
+                        (Some(s), true) => s.clone(),
+                    };
+                    properties.push([name.to_owned(), p.label.to_owned(), value(0), value(1)]);
+                }
+            };
+            add("", report.present, &report.dataset);
+            for v in report.variables.iter().filter(|v| v.differs()) {
+                add(&v.name, v.present, &v.fields);
+            }
+        }
+        let status = if data.diff_count > 0 || data.left_only_rows + data.right_only_rows > 0
+            || data.left_only_cols + data.right_only_cols > 0 {
+            "数据差异"
+        } else if !data.has_visible_shared_columns() {
+            "无可比列"
+        } else if report.has_changes() {
+            "仅属性差异"
+        } else {
+            data.agreement_label().unwrap_or("未比较")
+        };
+        Self {
+            rows: [data.left.rows, data.right.rows], cols: [data.left.names.len(), data.right.names.len()],
+            changed_rows: data.changed_rows, extra_rows: [data.left_only_rows, data.right_only_rows],
+            extra_cols: [data.left_only_cols, data.right_only_cols], changed_cells: data.changed_cells,
+            diff_count: data.diff_count, fields: report.changed_fields, variables: report.changed_variables,
+            properties, warning: data.key_report.warning().unwrap_or_default(), status,
+        }
+    }
+
+    fn has_issue(&self) -> bool {
+        self.diff_count > 0 || self.fields + self.variables > 0 || !self.warning.is_empty()
+            || self.extra_rows != [0, 0] || self.extra_cols != [0, 0] || self.status == "无可比列"
+    }
+}
+
+struct BatchResult {
+    pair: BatchPair,
+    stamps: [Option<FileStamp>; 2],
+    // A file without a counterpart is listed, not read as a table of deleted/added cells.
+    outcome: Result<Option<ComparisonStats>, String>,
+}
+
+impl BatchResult {
+    fn run(pair: BatchPair, options: &BatchOptions) -> Self {
+        let stamps = pair.stamps();
+        let outcome = if pair.ambiguous {
+            Err("同一目录有多个忽略大小写后同名的文件，未自动配对".into())
+        } else if pair.paths.iter().any(Option::is_none) {
+            Ok(None)
+        } else {
+            pair.compare(options).and_then(|data| {
+                if stamps.contains(&None) || stamps != pair.stamps() {
+                    return Err("比较期间文件发生变化，请重新比较".into());
+                }
+                Ok(Some(ComparisonStats::from_data(&data)))
+            })
+        };
+        Self { pair, stamps, outcome }
+    }
+
+    fn status(&self) -> &'static str {
+        match &self.outcome {
+            Ok(Some(stats)) => stats.status,
+            Ok(None) if self.pair.paths[0].is_some() => "仅左文件",
+            Ok(None) => "仅右文件",
+            Err(_) => "失败",
+        }
+    }
+
+    fn note(&self) -> &str {
+        match &self.outcome {
+            Ok(Some(stats)) => &stats.warning,
+            Ok(None) => "未找到同名文件",
+            Err(e) => e,
+        }
+    }
+
+    fn has_issue(&self) -> bool {
+        !matches!(&self.outcome, Ok(Some(stats)) if !stats.has_issue())
+    }
+}
+
+fn pair_sas_files(files: [Vec<PathBuf>; 2]) -> Vec<BatchPair> {
+    let mut by_name = std::collections::BTreeMap::<String, [Vec<PathBuf>; 2]>::new();
+    for (side, files) in files.into_iter().enumerate() {
+        for path in files {
+            by_name.entry(file_name(&path).to_lowercase()).or_default()[side].push(path);
+        }
+    }
+    let mut pairs = Vec::new();
+    for group in by_name.into_values() {
+        if group.iter().any(|paths| paths.len() > 1) {
+            for (side, files) in group.into_iter().enumerate() {
+                for file in files {
+                    let mut paths = [None, None];
+                    paths[side] = Some(file);
+                    pairs.push(BatchPair { paths, ambiguous: true });
+                }
+            }
+        } else {
+            pairs.push(BatchPair { paths: group.map(|mut paths| paths.pop()), ambiguous: false });
+        }
+    }
+    pairs
+}
+
+// Stream worksheet rows directly into the ZIP so large comparisons don't retain a second
+// copy of the data. Only the three fixed, trusted sheet names are used in XML attributes.
+mod xlsx {
+    use std::{
+        fmt::Write as _, fs::File, io::{self, Write as _}, path::{Path, PathBuf},
+        time::SystemTime,
+    };
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum Tab { Summary, Cells, Properties }
+
+    impl Tab {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Summary => "汇总",
+                Self::Cells => "单元格差异",
+                Self::Properties => "属性差异",
+            }
+        }
+
+        fn columns(self) -> &'static [(&'static str, u8)] {
+            match self {
+                Self::Summary => &[
+                    ("左侧文件", 30), ("右侧文件", 30), ("状态", 23), ("差异格", 14), ("值变更格", 14),
+                    ("范围内行数", 16), ("可见列数", 14), ("变更行", 12), ("仅左行", 12), ("仅右行", 12),
+                    ("仅左列", 12), ("仅右列", 12), ("数据集属性差异", 20), ("差异变量数", 16),
+                    ("左源行数", 14), ("右源行数", 14), ("左源列数", 14), ("右源列数", 14),
+                    ("数值容差", 18), ("主键", 25), ("比较范围", 54), ("提示或错误", 65),
+                ],
+                Self::Cells => &[
+                    ("左侧文件", 30), ("右侧文件", 30), ("左源行号", 14), ("右源行号", 14),
+                    ("变量名", 24), ("差异类型", 14), ("左值", 32), ("右值", 32),
+                    ("左值类型", 16), ("右值类型", 16), ("左显示值", 28), ("右显示值", 28),
+                ],
+                Self::Properties => &[
+                    ("左侧文件", 30), ("右侧文件", 30), ("层级", 14), ("变量名", 24),
+                    ("属性", 26), ("左值", 36), ("右值", 36),
+                ],
+            }
+        }
+    }
+
+    pub(super) enum Value<'a> { Text(&'a str), Count(Option<usize>) }
+
+    // Inline strings keep identifiers, raw SAS precision and formula-like text intact.
+    fn text(xml: &mut String, value: &str) -> io::Result<()> {
+        let mut units = 0;
+        for (i, c) in value.char_indices() {
+            units += c.len_utf16();
+            if units > 32_767 {
+                return Err(io::Error::other("单元格文本超过 Excel 的 32767 字符限制，未截断或保存"));
+            }
+            match c {
+                '&' => xml.push_str("&amp;"),
+                '<' => xml.push_str("&lt;"),
+                '>' => xml.push_str("&gt;"),
+                '\r' => xml.push_str("&#13;"),
+                '\n' | '\t' => xml.push(c),
+                '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => write!(xml, "_x{:04X}_", c as u32).unwrap(),
+                '_' if value.as_bytes().get(i..i + 7).is_some_and(|s| {
+                    s[1] == b'x' && s[2..6].iter().all(u8::is_ascii_hexdigit) && s[6] == b'_'
+                }) => xml.push_str("_x005F_"),
+                _ => xml.push(c),
+            }
+        }
+        Ok(())
+    }
+
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#;
+    const STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>
+        <fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF215776"/><bgColor indexed="64"/></patternFill></fill></fills>
+        <borders count="1"><border/></borders>
+        <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+        <cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>
+        <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#;
+
+    pub(super) struct Book {
+        zip: ZipWriter<File>,
+        sheets: Vec<(Tab, usize, usize)>,
+        row: usize,
+        bytes: usize,
+        xml: String,
+    }
+
+    impl Book {
+        fn start(&mut self, path: &str) -> io::Result<()> {
+            let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            self.zip.start_file(path, options)?;
+            Ok(())
+        }
+
+        fn end_sheet(&mut self) -> io::Result<()> {
+            if let Some(&(tab, _, _)) = self.sheets.last() {
+                let end = (b'A' + tab.columns().len() as u8 - 1) as char;
+                write!(self.zip, r#"</sheetData><autoFilter ref="A1:{end}{}"/></worksheet>"#, self.row)?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn sheet(&mut self, tab: Tab) -> io::Result<()> {
+            self.end_sheet()?;
+            let id = self.sheets.len() + 1;
+            let part = self.sheets.last().filter(|s| s.0 == tab).map_or(1, |s| s.2 + 1);
+            self.start(&format!("xl/worksheets/sheet{id}.xml"))?;
+            self.sheets.push((tab, id, part));
+            self.row = 0;
+            self.bytes = 0;
+            write!(self.zip, r#"<worksheet xmlns="{MAIN}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>"#)?;
+            for (i, (_, width)) in tab.columns().iter().enumerate() {
+                let n = i + 1;
+                write!(self.zip, r#"<col min="{n}" max="{n}" width="{width}" customWidth="1"/>"#)?;
+            }
+            self.zip.write_all(b"</cols><sheetData>")?;
+            let header: Vec<_> = tab.columns().iter().map(|&(name, _)| Value::Text(name)).collect();
+            self.row(&header)
+        }
+
+        pub(super) fn row(&mut self, values: &[Value<'_>]) -> io::Result<()> {
+            let tab = self.sheets.last().unwrap().0;
+            debug_assert_eq!(values.len(), tab.columns().len());
+            // Leave room for the header and keep ZIP entries below the 32-bit size limit.
+            if self.row >= 1_048_576 || self.bytes >= 3_000_000_000 {
+                self.sheet(tab)?;
+            }
+            self.row += 1;
+            let row = self.row;
+            let xml = &mut self.xml;
+            xml.clear();
+            write!(xml, r#"<row r="{row}">"#).unwrap();
+            for (i, value) in values.iter().enumerate() {
+                let col = (b'A' + i as u8) as char;
+                match value {
+                    Value::Count(None) => (),
+                    Value::Count(Some(n)) => write!(xml, r#"<c r="{col}{row}"><v>{n}</v></c>"#).unwrap(),
+                    Value::Text(s) => {
+                        let style = if row == 1 { " s=\"1\"" } else { "" };
+                        write!(xml, r#"<c r="{col}{row}"{style} t="inlineStr"><is><t xml:space="preserve">"#).unwrap();
+                        text(xml, s).map_err(|e| io::Error::other(format!("{} {col}{row}：{e}", tab.name())))?;
+                        xml.push_str("</t></is></c>");
+                    }
+                }
+            }
+            xml.push_str("</row>");
+            self.bytes += xml.len();
+            self.zip.write_all(xml.as_bytes())
+        }
+
+        fn finish(mut self) -> io::Result<()> {
+            self.end_sheet()?;
+            self.sheets.sort_by_key(|s| s.0);
+            let mut types = String::from(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                <Default Extension="xml" ContentType="application/xml"/>
+                <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>"#);
+            let mut rels = format!(r#"{RELS}<Relationship Id="styles" Type="{REL}/styles" Target="styles.xml"/>"#);
+            let mut workbook = format!(r#"<workbook xmlns="{MAIN}" xmlns:r="{REL}"><bookViews><workbookView/></bookViews><sheets>"#);
+            for &(tab, id, part) in &self.sheets {
+                let name = if part == 1 { tab.name().to_owned() } else { format!("{} {part}", tab.name()) };
+                write!(workbook, r#"<sheet name="{name}" sheetId="{id}" r:id="rId{id}"/>"#).unwrap();
+                write!(rels, r#"<Relationship Id="rId{id}" Type="{REL}/worksheet" Target="worksheets/sheet{id}.xml"/>"#).unwrap();
+                write!(types, r#"<Override PartName="/xl/worksheets/sheet{id}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#).unwrap();
+            }
+            self.start("[Content_Types].xml")?;
+            write!(self.zip, "{types}</Types>")?;
+            self.start("_rels/.rels")?;
+            write!(self.zip, r#"{RELS}<Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#)?;
+            self.start("xl/workbook.xml")?;
+            write!(self.zip, "{workbook}</sheets></workbook>")?;
+            self.start("xl/_rels/workbook.xml.rels")?;
+            write!(self.zip, "{rels}</Relationships>")?;
+            self.start("xl/styles.xml")?;
+            self.zip.write_all(STYLES.as_bytes())?;
+            self.zip.finish()?.sync_all()
+        }
+    }
+
+    pub(super) fn save(path: &Path, write: impl FnOnce(&mut Book) -> io::Result<()>) -> io::Result<PathBuf> {
+        let mut dest = path.to_owned();
+        let implicit = path.extension().is_none();
+        if implicit {
+            dest.set_extension("xlsx");
+        } else if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx")) {
+            return Err(io::Error::other("请使用 .xlsx 扩展名"));
+        }
+        // Only an explicitly selected .xlsx path went through the native overwrite prompt.
+        let original = super::file_stamp(&dest);
+        if dest.try_exists()? && (implicit || original.is_none() || !dest.is_file()) {
+            return Err(io::Error::other(format!("{} 已存在，请另选文件名", dest.display())));
+        }
+        let id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let temp = dest.with_file_name(format!(".sas-diff-{}-{id}.tmp", std::process::id()));
+        let file = File::create_new(&temp)?;
+        let result = (|| {
+            let mut book = Book { zip: ZipWriter::new(file), sheets: Vec::new(), row: 0, bytes: 0, xml: String::new() };
+            write(&mut book)?;
+            book.finish()?;
+            if super::file_stamp(&dest) != original || dest.try_exists()? != original.is_some() {
+                return Err(io::Error::other("导出期间目标文件发生变化，请另选文件名"));
+            }
+            std::fs::rename(&temp, &dest)
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(dest)
+    }
+}
+
+enum ReportSource {
+    Current { view: Box<SearchSnapshot>, paths: [Option<PathBuf>; 2], expected: usize },
+    Batch(Vec<Arc<BatchResult>>),
+}
+
+struct ExcelReport {
+    options: BatchOptions,
+    scope: String,
+    source: ReportSource,
+}
+
+struct ReportEntry<'a> {
+    names: [String; 2],
+    status: &'a str,
+    note: &'a str,
+    stats: Option<&'a ComparisonStats>,
+    dimensions: Option<(usize, usize)>,
+}
+
+impl ExcelReport {
+    fn current(core: &GridCore, paths: [Option<PathBuf>; 2]) -> Self {
+        Self {
+            options: BatchOptions { tolerance: core.data.numeric_tolerance, keys: core.data.keys.clone() },
+            scope: format!("当前视图 · {} 项筛选 · 隐藏 {} 列{} · 属性含隐藏列",
+                core.active_filter_count(), core.data.hidden_column_count(), if core.only_diffs { " · 只看差异" } else { "" }),
+            source: ReportSource::Current {
+                view: Box::new(core.search_snapshot()), paths, expected: core.differences.len,
+            },
+        }
+    }
+
+    fn batch(batch: &BatchState) -> Option<Self> {
+        batch.complete().then(|| Self {
+            options: batch.options.clone(), scope: "整批 · 全部行列和属性".into(),
+            source: ReportSource::Batch(batch.results.clone()),
+        })
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<PathBuf> {
+        xlsx::save(path, |book| self.write(book))
+    }
+
+    fn write(&self, book: &mut xlsx::Book) -> std::io::Result<()> {
+        use std::io::Error;
+        use xlsx::{Tab, Value::{Count, Text}};
+        let names = |paths: &[Option<PathBuf>; 2]| paths.each_ref().map(|p| p.as_deref().map(file_name).unwrap_or_default());
+        let mut entries = Vec::new();
+        let mut current;
+        book.sheet(Tab::Cells)?;
+        match &self.source {
+            ReportSource::Current { view, paths, expected } => {
+                let files = names(paths);
+                let data = &view.data;
+                current = ComparisonStats::from_data(data);
+                let (total, changed) = Self::write_cells(book, &files, data, view.rows.iter(), &view.cols)?;
+                if total != *expected {
+                    return Err(Error::other("明细数与当前差异索引不一致，请重新比较"));
+                }
+                current.diff_count = total;
+                current.changed_cells = changed;
+                current.changed_rows = 0;
+                current.extra_rows = [0, 0];
+                for row in view.rows.iter() {
+                    match data.aligned_rows[row].diff {
+                        RowDiff::Changed => current.changed_rows += 1,
+                        RowDiff::LeftOnly => current.extra_rows[0] += 1,
+                        RowDiff::RightOnly => current.extra_rows[1] += 1,
+                        RowDiff::Same => (),
+                    }
+                }
+                let status = if view.cols.is_empty() { "无可见列" }
+                    else if view.rows.is_empty() && data.rows() > 0 { "无可见行" }
+                    else if paths[1].is_none() { "仅左文件" }
+                    else if paths[0].is_none() { "仅右文件" }
+                    else if total == 0 && view.rows.len() < data.rows() { "范围内无差异格" }
+                    else { current.status };
+                entries.push(ReportEntry { names: files, status, note: &current.warning, stats: Some(&current),
+                    dimensions: Some((view.rows.len(), view.cols.len())) });
+            }
+            ReportSource::Batch(results) => {
+                for row in results {
+                    let files = names(&row.pair.paths);
+                    let stats = row.outcome.as_ref().ok().and_then(Option::as_ref);
+                    if let Some(stats) = stats {
+                        let stale = || Error::other(format!("{}：源文件或比较结果已变化，请重新批量比较", row.pair.name()));
+                        if row.stamps != row.pair.stamps() { return Err(stale()); }
+                        // No re-read is necessary for metadata-only differences or identical tables.
+                        if stats.diff_count != 0 {
+                            let data = row.pair.compare(&self.options)
+                                .map_err(|e| Error::other(format!("{}：{e}，请重新批量比较", row.pair.name())))?;
+                            if row.stamps != row.pair.stamps() || ComparisonStats::from_data(&data) != *stats {
+                                return Err(stale());
+                            }
+                            let cols: Vec<_> = (0..data.columns.len()).collect();
+                            let counts = Self::write_cells(book, &files, &data, 0..data.rows(), &cols)?;
+                            if counts != (stats.diff_count, stats.changed_cells) { return Err(stale()); }
+                        }
+                    }
+                    entries.push(ReportEntry {
+                        names: files, status: row.status(), note: row.note(), stats,
+                        dimensions: stats.map(|s| (s.rows[0] + s.extra_rows[1], s.cols[0] + s.extra_cols[1])),
+                    });
+                }
+            }
+        }
+        book.sheet(Tab::Summary)?;
+        let keys = if self.options.keys.is_empty() { "自动对齐".to_owned() } else { self.options.keys.join(" + ") };
+        let tolerance = self.options.tolerance.to_string();
+        for entry in &entries {
+            let count = |f: fn(&ComparisonStats) -> usize| Count(entry.stats.map(f));
+            book.row(&[
+                Text(&entry.names[0]), Text(&entry.names[1]), Text(entry.status),
+                count(|s| s.diff_count), count(|s| s.changed_cells), Count(entry.dimensions.map(|d| d.0)),
+                Count(entry.dimensions.map(|d| d.1)), count(|s| s.changed_rows),
+                count(|s| s.extra_rows[0]), count(|s| s.extra_rows[1]), count(|s| s.extra_cols[0]), count(|s| s.extra_cols[1]),
+                count(|s| s.fields), count(|s| s.variables), count(|s| s.rows[0]), count(|s| s.rows[1]),
+                count(|s| s.cols[0]), count(|s| s.cols[1]), Text(&tolerance), Text(&keys), Text(&self.scope), Text(entry.note),
+            ])?;
+        }
+        book.sheet(Tab::Properties)?;
+        for entry in entries {
+            let Some(stats) = entry.stats else { continue };
+            for [name, label, left, right] in &stats.properties {
+                book.row(&[Text(&entry.names[0]), Text(&entry.names[1]),
+                    Text(if name.is_empty() { "数据集" } else { "变量" }), Text(name), Text(label), Text(left), Text(right)])?;
+            }
+        }
+        if let ReportSource::Batch(results) = &self.source {
+            for row in results {
+                if matches!(row.outcome, Ok(Some(_))) && row.stamps != row.pair.stamps() {
+                    return Err(Error::other(format!("{}：导出期间文件已变化，请重新批量比较", row.pair.name())));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_cells(
+        book: &mut xlsx::Book, names: &[String; 2], data: &DiffData,
+        rows: impl Iterator<Item = usize>, cols: &[usize],
+    ) -> std::io::Result<(usize, usize)> {
+        use xlsx::Value::{Count, Text};
+        fn kind(cell: Option<&Cell>) -> &'static str {
+            match cell {
+                None => "不存在",
+                Some(Cell::Missing(None)) => "缺失值",
+                Some(Cell::Missing(Some(_))) => "特殊缺失值",
+                Some(Cell::Text(_)) => "字符",
+                Some(Cell::Bytes(_)) => "字节",
+                Some(Cell::Number(_)) => "数值",
+            }
+        }
+        let mut total = 0;
+        let mut changed = 0;
+        for row in rows {
+            let pair = data.aligned_rows[row];
+            if pair.diff == RowDiff::Same && data.left_only_cols + data.right_only_cols == 0 { continue; }
+            for &col in cols {
+                let diff = match data.cell_diff(row, col) {
+                    CellDiff::Same => continue,
+                    CellDiff::Changed => { changed += 1; "变更" }
+                    CellDiff::LeftOnly => "仅左",
+                    CellDiff::RightOnly => "仅右",
+                };
+                let (left, right) = data.cells(row, col);
+                let (lf, rf) = data.column_formats(col);
+                let display = |cell: Option<&Cell>, fmt: Option<&SasFormat>| match (cell, fmt) {
+                    (Some(Cell::Number(n)), Some(fmt)) => fmt.format_number(*n),
+                    _ => None,
+                };
+                let l = left.map(Cell::display).unwrap_or_else(|| "[不存在]".into());
+                let r = right.map(Cell::display).unwrap_or_else(|| "[不存在]".into());
+                book.row(&[
+                    Text(&names[0]), Text(&names[1]), Count(pair.left.map(|n| n + 1)), Count(pair.right.map(|n| n + 1)),
+                    Text(&data.columns[col].name), Text(diff), Text(&l), Text(&r), Text(kind(left)), Text(kind(right)),
+                    Text(display(left, lf).as_deref().unwrap_or(&l)), Text(display(right, rf).as_deref().unwrap_or(&r)),
+                ])?;
+                total += 1;
+            }
+        }
+        Ok((total, changed))
+    }
+}
+
+#[derive(Default)]
+enum ExportState {
+    #[default]
+    Idle,
+    Choosing,
+    Writing,
+    Saved(PathBuf),
+    Failed(String),
+}
+
+impl ExportState {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Choosing | Self::Writing)
+    }
+}
+
+// Only application preferences belong here, never file selections, grid data or filters.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Preferences {
+    appearance: Appearance,
+    view_mode: DiffViewMode,
+    numeric_tolerance: f64,
+    detail_hex_mode: bool,
+    directories: [Option<PathBuf>; 2],
+    window_size: Option<[u32; 2]>,
+}
+
+impl Preferences {
+    fn valid_size([width, height]: [u32; 2]) -> bool {
+        (660..=16384).contains(&width) && (500..=16384).contains(&height)
+    }
+
+    fn folder(path: &str) -> Option<PathBuf> {
+        let dir = Path::new(path);
+        if !dir.is_absolute() || path.chars().any(char::is_control) {
+            return None;
+        }
+        // Never initiate a UNC or device path lookup from a settings file.
+        #[cfg(windows)]
+        if !matches!(dir.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) {
+            return None;
+        }
+        Some(dir.to_owned())
+    }
+
+    fn from_json(value: &serde_json::Value) -> Self {
+        let tolerance = &value["numeric_tolerance"];
+        let numeric_tolerance = tolerance.as_str().and_then(|s| parse_numeric_tolerance(s).ok())
+            .or_else(|| tolerance.as_f64().filter(|n| n.is_finite() && *n >= 0.0))
+            .unwrap_or(0.0);
+        Self {
+            appearance: match value["appearance"].as_str() {
+                Some("light") => Appearance::Light,
+                Some("dark") => Appearance::Dark,
+                _ => Appearance::System,
+            },
+            view_mode: if value["view_mode"] == "split" { DiffViewMode::Split } else { DiffViewMode::Unified },
+            numeric_tolerance,
+            detail_hex_mode: value["detail_hex_mode"].as_bool().unwrap_or(false),
+            directories: std::array::from_fn(|i| value["directories"][i].as_str().and_then(Self::folder)),
+            window_size: serde_json::from_value::<[u32; 2]>(value["window_size"].clone())
+                .ok().filter(|size| Self::valid_size(*size)),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let dirs = self.directories.each_ref().map(|dir| dir.as_deref().and_then(Path::to_str)
+            .filter(|path| Self::folder(path).is_some()));
+        serde_json::json!({
+            "schema": 1,
+            "appearance": match self.appearance {
+                Appearance::System => "system", Appearance::Light => "light", Appearance::Dark => "dark",
+            },
+            "view_mode": if self.view_mode == DiffViewMode::Split { "split" } else { "unified" },
+            // Use Rust's round-trip decimal spelling even at a strict comparison boundary.
+            "numeric_tolerance": self.numeric_tolerance.to_string(),
+            "detail_hex_mode": self.detail_hex_mode,
+            "directories": dirs,
+            "window_size": self.window_size,
+        })
+    }
+}
+
+struct SettingsFile {
+    path: PathBuf,
+    saved_revision: std::sync::Mutex<u64>,
+}
+
+impl SettingsFile {
+    const LIMIT: u64 = 256 * 1024;
+
+    fn local_path() -> Option<PathBuf> {
+        #[cfg(windows)]
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|home| home.join(".config")));
+        Some(base.filter(|dir| dir.is_absolute())?.join("SasDataDiff").join("settings.json"))
+    }
+
+    fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(path)?.take(Self::LIMIT + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn save(&self, revision: u64, prefs: &Preferences) -> std::io::Result<()> {
+        // A background write can finish after a newer edit or the exit flush.
+        let mut saved = self.saved_revision.lock().unwrap_or_else(|err| err.into_inner());
+        if revision <= *saved { return Ok(()); }
+        let bytes = serde_json::to_vec_pretty(&prefs.json())?;
+        if bytes.len() as u64 > Self::LIMIT {
+            return Err(std::io::Error::other("配置文件过大"));
+        }
+        if let Some(parent) = self.path.parent() { std::fs::create_dir_all(parent)?; }
+        let id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let temp = self.path.with_file_name(format!(".settings-{}-{id}.tmp", std::process::id()));
+        let mut file = File::create_new(&temp)?;
+        let result = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        } else {
+            *saved = revision;
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct SettingsStore {
+    file: Option<Arc<SettingsFile>>,
+    revision: u64,
+    pending: Option<Task<()>>,
+    notice: Option<&'static str>,
+}
+
+impl SettingsStore {
+    fn load(path: Option<PathBuf>) -> (Preferences, Self) {
+        let disabled = |message| (Preferences::default(), Self { notice: Some(message), ..Self::default() });
+        let Some(path) = path else { return disabled("本地配置目录不可用，偏好仅本次有效") };
+        let mut notice = None;
+        let prefs = match SettingsFile::read(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Preferences::default(),
+            Err(_) => return disabled("无法读取本地配置，偏好仅本次有效"),
+            Ok(bytes) if bytes.len() as u64 > SettingsFile::LIMIT => return disabled("本地配置过大，已跳过读写"),
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(value) if value.is_object() => {
+                    if value.get("schema").is_some_and(|v| v.as_u64() != Some(1)) {
+                        return disabled("本地配置版本不兼容，已跳过读写");
+                    }
+                    Preferences::from_json(&value)
+                }
+                _ => {
+                    notice = Some("本地配置损坏，已使用默认值");
+                    Preferences::default()
+                }
+            },
+        };
+        let file = SettingsFile { path, saved_revision: std::sync::Mutex::new(0) };
+        (prefs, Self { file: Some(Arc::new(file)), notice, ..Self::default() })
+    }
+
+    fn schedule(&mut self, prefs: &Preferences, cx: &Context<App>) {
+        let Some(file) = self.file.clone() else { return };
+        self.revision += 1;
+        let revision = self.revision;
+        let prefs = prefs.clone();
+        let background = cx.background_executor().clone();
+        self.pending = Some(cx.spawn(async move |view, cx| {
+            background.timer(Duration::from_millis(350)).await;
+            let result = background.spawn(async move { file.save(revision, &prefs) }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.settings.revision == revision {
+                    this.settings.notice = result.err().map(|_| "未能保存本地配置，请检查目录写入权限");
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn flush(&mut self, prefs: &Preferences) {
+        self.pending = None;
+        if self.revision != 0 && let Some(file) = &self.file {
+            let _ = file.save(self.revision, prefs);
+        }
+    }
+}
+
 struct App {
+    prefs: Preferences,
+    settings: SettingsStore,
     sides: [FileSide; 2],
+    batch: BatchState,
+    export: ExportState,
     _file_events: [Subscription; 2],
     _file_focus_events: [Subscription; 2],
     _theme_subscription: Subscription,
     _watch_task: Task<()>,
     grids: Option<GridViews>,
-    view_mode: DiffViewMode,
     active_pane: GridPane,
     split_scroll_v: Pixels,
     split_scroll_h: Pixels,
     selected_cell: Option<(usize, usize)>,
-    detail_hex_mode: bool,
     cell_menu: Option<CellContextMenu>,
     column_chooser: Option<ColumnChooserPopup>,
     column_chooser_sub: Option<Subscription>,
@@ -3936,13 +5413,17 @@ struct App {
     copy_feedback_gen: u64,
     filter_popup: Option<FilterPopup>,
     filter_sub: Option<Subscription>,
+    search_input: Entity<InputState>,
+    _search_sub: Subscription,
+    _navigation_keys: Subscription,
+    search_gen: Arc<AtomicU64>,
+    searching: bool,
+    pending_search: Option<(bool, gpui_kit::AnyWindowHandle)>,
     tolerance_input: Entity<InputState>,
     _tolerance_sub: Subscription,
-    numeric_tolerance: f64,
     tolerance_error: Option<&'static str>,
     choosing_folder: bool,
-    comparing: bool,
-    compare_gen: u64,
+    comparison: CompareState,
     compared_paths: (Option<PathBuf>, Option<PathBuf>),
     watched_stamps: (Option<FileStamp>, Option<FileStamp>),
     status: String,
@@ -3950,8 +5431,42 @@ struct App {
 }
 
 impl App {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, prefs: Preferences, settings: SettingsStore) -> Self {
         fix_table_selection_overlay(cx);
+        let dimensions = |window: &Window| {
+            let viewport = window.viewport_size();
+            [f32::from(viewport.width).round() as u32, f32::from(viewport.height).round() as u32]
+        };
+        let mut last_size = dimensions(window);
+        if let Some([width, height]) = prefs.window_size
+            && !window.is_maximized() && !window.is_fullscreen()
+            && let Some(display) = window.display(cx)
+        {
+            let bounds = display.visible_bounds();
+            let origin = window.bounds().origin;
+            let available = bounds.origin + point(bounds.size.width, bounds.size.height) - origin;
+            window.resize(size(
+                px(width as f32).min(available.x).max(px(660.)),
+                px(height as f32).min(available.y).max(px(500.)),
+            ));
+        }
+        cx.observe_window_bounds(window, move |this, window, cx| {
+            let current = dimensions(window);
+            if !window.is_maximized() && !window.is_fullscreen() && current != last_size
+                && Preferences::valid_size(current)
+            {
+                last_size = current;
+                if this.prefs.window_size != Some(current) {
+                    this.prefs.window_size = Some(current);
+                    this.settings.schedule(&this.prefs, cx);
+                }
+            }
+        }).detach();
+        cx.on_release(|this, _| this.settings.flush(&this.prefs)).detach();
+        cx.on_app_quit(|this, _| {
+            this.settings.flush(&this.prefs);
+            std::future::ready(())
+        }).detach();
         let _theme_subscription = cx.observe_global::<UiTheme>(|_, cx| {
             fix_table_selection_overlay(cx);
         });
@@ -3970,7 +5485,7 @@ impl App {
                     this.sides[1].selected(cx).cloned(),
                 );
                 if next != this.compared_paths
-                    || (this.grids.is_none() && (next.0.is_some() || next.1.is_some()))
+                    || (this.grids.is_none() && !this.comparison.running() && (next.0.is_some() || next.1.is_some()))
                 {
                     this.start_compare(window, cx);
                 }
@@ -3994,8 +5509,27 @@ impl App {
                 }
             })
         });
+        // Table actions (notably Escape) run before capture_key_down. Intercept only
+        // navigation shortcuts in this window, even after a popup loses focus.
+        let window_id = window.window_handle().window_id();
+        let view = cx.entity().downgrade();
+        let _navigation_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() == window_id {
+                let _ = view.update(cx, |this, cx| this.on_navigation_key(&event.keystroke, window, cx));
+            }
+        });
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("全表搜索 · Ctrl+F"));
+        let _search_sub = cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.schedule_search(cx);
+            }
+        });
         let tolerance_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("精确 (如 0.000001)"));
+        if prefs.numeric_tolerance > 0.0 {
+            let text = format!("{:?}", prefs.numeric_tolerance);
+            tolerance_input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
         let _tolerance_sub = cx.subscribe_in(
             &tolerance_input,
             window,
@@ -4005,25 +5539,54 @@ impl App {
                 }
             },
         );
+        // Each side restores independently. The live list stays empty until a scan succeeds.
+        for (i, dir) in prefs.directories.iter().enumerate() {
+            let Some(dir) = dir.clone() else { continue };
+            cx.spawn_in(window, async move |view, cx| {
+                let path = dir.clone();
+                let files = cx.background_executor().spawn(async move { list_sas_files(&path) }).await;
+                let _ = view.update_in(cx, |this, window, cx| {
+                    if this.sides[i].dir.is_some() || this.prefs.directories[i].as_ref() != Some(&dir) {
+                        return; // A manual choice (including the same directory) takes precedence.
+                    }
+                    match files {
+                        Ok(files) => this.sides[i].set_folder(Some(dir), files, window, cx),
+                        Err(_) => {
+                            this.set_folder(i, None, Vec::new(), window, cx);
+                            if this.grids.is_none() && !this.comparison.running() {
+                                this.status = "上次的文件夹不可用，请重新选择文件夹".into();
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
         let _watch_task = Self::spawn_watcher(window, cx);
         cx.spawn_in(window, async move |view, cx| {
             cx.background_executor().timer(Duration::from_millis(1200)).await;
             let _ = view.update_in(cx, |this, window, cx| this.check_update(window, cx));
         })
         .detach();
+        let active_pane = match prefs.view_mode {
+            DiffViewMode::Unified => GridPane::Unified,
+            DiffViewMode::Split => GridPane::SplitLeft,
+        };
         Self {
+            prefs,
+            settings,
             sides,
+            batch: BatchState::default(),
+            export: ExportState::Idle,
             _file_events: file_events,
             _file_focus_events: file_focus_events,
             _theme_subscription,
             _watch_task,
             grids: None,
-            view_mode: DiffViewMode::Unified,
-            active_pane: GridPane::Unified,
+            active_pane,
             split_scroll_v: px(0.),
             split_scroll_h: px(0.),
             selected_cell: None,
-            detail_hex_mode: false,
             cell_menu: None,
             column_chooser: None,
             column_chooser_sub: None,
@@ -4031,13 +5594,17 @@ impl App {
             copy_feedback_gen: 0,
             filter_popup: None,
             filter_sub: None,
+            search_input,
+            _search_sub,
+            _navigation_keys,
+            search_gen: Arc::default(),
+            searching: false,
+            pending_search: None,
             tolerance_input,
             _tolerance_sub,
-            numeric_tolerance: 0.0,
             tolerance_error: None,
             choosing_folder: false,
-            comparing: false,
-            compare_gen: 0,
+            comparison: CompareState::default(),
             compared_paths: (None, None),
             watched_stamps: (None, None),
             status: "选择任意一侧 SAS 文件即可自动比较".into(),
@@ -4045,14 +5612,24 @@ impl App {
         }
     }
 
+    fn set_appearance(&mut self, target: Appearance, cx: &mut Context<Self>) {
+        if self.prefs.appearance != target {
+            self.prefs.appearance = target;
+            UiTheme::set_appearance(cx, target);
+            fix_table_selection_overlay(cx);
+            self.settings.schedule(&self.prefs, cx);
+            cx.notify();
+        }
+    }
+
     fn on_tolerance_input_changed(&mut self, cx: &mut Context<Self>) {
         let raw = self.tolerance_input.read(cx).value().to_string();
         match parse_numeric_tolerance(&raw) {
             Ok(tolerance) => {
-                let changed = self.numeric_tolerance.to_bits() != tolerance.to_bits();
                 self.tolerance_error = None;
-                self.numeric_tolerance = tolerance;
-                if changed {
+                if self.prefs.numeric_tolerance.to_bits() != tolerance.to_bits() {
+                    self.prefs.numeric_tolerance = tolerance;
+                    self.settings.schedule(&self.prefs, cx);
                     if let Some(grids) = &self.grids {
                         grids.core.borrow_mut().set_tolerance(tolerance);
                         self.refresh_after_rebuild(cx);
@@ -4070,8 +5647,9 @@ impl App {
         self.tolerance_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.tolerance_error = None;
-        if self.numeric_tolerance != 0.0 {
-            self.numeric_tolerance = 0.0;
+        if self.prefs.numeric_tolerance != 0.0 {
+            self.prefs.numeric_tolerance = 0.0;
+            self.settings.schedule(&self.prefs, cx);
             if let Some(grids) = &self.grids {
                 grids.core.borrow_mut().set_tolerance(0.0);
                 self.refresh_after_rebuild(cx);
@@ -4235,32 +5813,44 @@ impl App {
         cx.notify();
     }
 
-    fn clear_grid(&mut self) {
+    fn clear_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grids = None;
+        self.comparison.pending_keys = None;
+        self.copy_feedback = None;
+        self.search_gen.fetch_add(1, Ordering::Relaxed);
+        self.searching = false;
+        self.pending_search = None;
+        if !self.search_input.read(cx).value().is_empty() {
+            self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.split_scroll_v = px(0.);
         self.split_scroll_h = px(0.);
         self.selected_cell = None;
         self.cell_menu = None;
-        self.column_chooser = None;
-        self.column_chooser_sub = None;
+        if !matches!(self.column_chooser.as_ref().map(|p| &p.mode), Some(ChooserMode::Batch { .. })) {
+            self.column_chooser = None;
+            self.column_chooser_sub = None;
+        }
         self.filter_popup = None;
         self.filter_sub = None;
     }
 
-    fn set_view_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
-        if self.view_mode == mode {
+    fn set_view_mode(&mut self, mode: DiffViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.view_mode == mode {
             return;
         }
         let saved_scroll = self.grids.as_ref().map(|grids| {
-            let source = grids.active_table(self.view_mode, self.active_pane);
+            let source = grids.active_table(self.prefs.view_mode, self.active_pane);
             let v = source.read(cx).vertical_scroll_handle.0.borrow().base_handle.offset().y;
             let h = source.read(cx).horizontal_scroll_handle.offset().x;
             (v, h)
         });
-        self.view_mode = mode;
+        self.prefs.view_mode = mode;
+        self.settings.schedule(&self.prefs, cx);
         self.active_pane = match mode {
             DiffViewMode::Unified => GridPane::Unified,
-            DiffViewMode::Split => GridPane::SplitLeft,
+            DiffViewMode::Split => self.grids.as_ref()
+                .map_or(GridPane::SplitLeft, |g| g.core.borrow().split_pane_for_focus()),
         };
         self.cell_menu = None;
         if let Some(grids) = &self.grids {
@@ -4290,14 +5880,21 @@ impl App {
                     }
                 }
             }
-            grids.sync_focus_for(mode, self.active_pane, cx);
             grids.refresh_all(cx);
+            // The two layouts use different column widths and viewport sizes.
+            let focus = grids.core.borrow().selection.focus;
+            if let Some((row, col)) = focus && grids.core.borrow().selection.is_selected(row, col) {
+                grids.reveal(mode, self.active_pane, row, col, cx);
+            } else {
+                grids.sync_focus_for(mode, self.active_pane, cx);
+            }
+            window.focus(&grids.active_table(mode, self.active_pane).focus_handle(cx), cx);
         }
         cx.notify();
     }
 
     fn sync_split_scroll(&mut self, cx: &mut Context<Self>) {
-        if self.view_mode != DiffViewMode::Split {
+        if self.prefs.view_mode != DiffViewMode::Split {
             return;
         }
         let Some(grids) = &self.grids else { return };
@@ -4367,6 +5964,7 @@ impl App {
 
     fn toggle_column_chooser(
         &mut self,
+        mode: ChooserMode,
         anchor: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4379,20 +5977,29 @@ impl App {
             self.close_filter_popup(cx);
         }
         self.cell_menu = None;
-        if self.grids.is_none() {
+        if self.grids.is_none() && !matches!(mode, ChooserMode::Batch { .. }) {
             return;
         }
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名…"));
+        let placeholder = match &mode {
+            ChooserMode::Visibility => "搜索列名…",
+            ChooserMode::Keys(_) => "搜索左右共同列…",
+            ChooserMode::Metadata { .. } => "搜索变量、属性或值…",
+            ChooserMode::Batch { .. } => "搜索文件名、状态或提示…",
+        };
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let sub = cx.subscribe_in(&search_input, window, |this, entity, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 if let Some(popup) = &mut this.column_chooser {
                     popup.search = entity.read(cx).value().to_string();
+                    popup.page = 0;
                     popup.scroll_handle.set_offset(point(px(0.), px(0.)));
                 }
                 cx.notify();
             }
         });
         self.column_chooser = Some(ColumnChooserPopup {
+            mode,
+            page: 0,
             anchor,
             search: String::new(),
             search_input: search_input.clone(),
@@ -4401,6 +6008,37 @@ impl App {
         self.column_chooser_sub = Some(sub);
         search_input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    fn toggle_key(&mut self, upper: Option<&str>, cx: &mut Context<Self>) {
+        let Some(ChooserMode::Keys(keys)) = self.column_chooser.as_mut().map(|p| &mut p.mode) else { return };
+        match upper {
+            None => keys.clear(),
+            Some(name) if keys.iter().any(|k| k == name) => keys.retain(|k| k != name),
+            Some(name) => keys.push(name.to_owned()),
+        }
+        cx.notify();
+    }
+
+    fn apply_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ChooserMode::Keys(keys)) = self.column_chooser.as_ref().map(|p| &p.mode) else { return };
+        let keys = keys.clone();
+        let Some(grids) = &self.grids else { return };
+        if keys.iter().any(|name| grids.core.borrow().data.shared_column(name).is_none()) {
+            return;
+        }
+        let changed = self.comparison.keys(&grids.core.borrow().data.keys) != keys;
+        self.dismiss_comparison_panel(window, cx);
+        if changed {
+            self.compare_with_keys(Some(keys), window, cx);
+        }
+    }
+
+    fn dismiss_comparison_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_column_chooser(cx);
+        if let Some(grids) = &self.grids {
+            window.focus(&grids.active_table(self.prefs.view_mode, self.active_pane).focus_handle(cx), cx);
+        }
     }
 
     fn close_column_chooser(&mut self, cx: &mut Context<Self>) {
@@ -4519,7 +6157,7 @@ impl App {
     }
 
     fn default_copy_mode(&self) -> CopyMode {
-        match self.view_mode {
+        match self.prefs.view_mode {
             DiffViewMode::Unified => CopyMode::Display,
             DiffViewMode::Split => self.active_pane.default_copy_mode(),
         }
@@ -4566,9 +6204,9 @@ impl App {
                 Some((sr, sc))
             })
         };
-        grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+        grids.sync_focus_for(self.prefs.view_mode, self.active_pane, cx);
         let focus_handle = grids
-            .active_table(self.view_mode, self.active_pane)
+            .active_table(self.prefs.view_mode, self.active_pane)
             .focus_handle(cx);
         window.focus(&focus_handle, cx);
         self.selected_cell = focus_cell;
@@ -4579,10 +6217,92 @@ impl App {
     fn clear_cell_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(grids) = &self.grids {
             grids.core.borrow_mut().selection.clear();
-            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
+            grids.sync_focus_for(self.prefs.view_mode, self.active_pane, cx);
         }
         self.selected_cell = None;
         self.cell_menu = None;
+        cx.notify();
+    }
+
+    fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        let counter = self.search_gen.clone();
+        let generation = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let needle = self.search_input.read(cx).value();
+        self.pending_search = None;
+        self.searching = !needle.trim().is_empty() && self.grids.is_some();
+        cx.notify();
+        let Some(grids) = &self.grids else { return };
+        grids.core.borrow_mut().matches = CellHits::default();
+        grids.notify_all(cx);
+        if !self.searching { return; }
+
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            background.timer(Duration::from_millis(180)).await;
+            if counter.load(Ordering::Relaxed) != generation { return; }
+            let Ok(Some(snapshot)) = view.update(cx, |this, _| {
+                this.grids.as_ref().map(|grids| grids.core.borrow().search_snapshot())
+            }) else { return };
+            let Some(hits) = background.spawn(async move {
+                snapshot.search(&needle, || counter.load(Ordering::Relaxed) != generation)
+            }).await else { return };
+            let pending = view.update(cx, |this, cx| {
+                // A filter, refresh or new query can finish before the old worker returns.
+                if this.search_gen.load(Ordering::Relaxed) != generation { return None; }
+                let grids = this.grids.as_ref()?;
+                grids.core.borrow_mut().matches = hits;
+                grids.notify_all(cx);
+                this.searching = false;
+                cx.notify();
+                this.pending_search.take()
+            });
+            if let Ok(Some((back, handle))) = pending {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.search_gen.load(Ordering::Relaxed) == generation {
+                            this.jump(Navigation::Search, back, window, cx);
+                        }
+                    });
+                });
+            }
+        }).detach();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.schedule_search(cx);
+        if let Some(grids) = &self.grids {
+            window.focus(&grids.active_table(self.prefs.view_mode, self.active_pane).focus_handle(cx), cx);
+        }
+    }
+
+    fn toggle_only_diffs(&mut self, cx: &mut Context<Self>) {
+        let Some(grids) = &self.grids else { return };
+        grids.core.borrow_mut().toggle_only_diffs();
+        self.refresh_after_rebuild(cx);
+    }
+
+    fn jump(&mut self, target: Navigation, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_search = None;
+        if target == Navigation::Search && self.searching {
+            self.pending_search = Some((back, window.window_handle()));
+            return;
+        }
+        let Some(grids) = &self.grids else { return };
+        let (row, col) = {
+            let mut core = grids.core.borrow_mut();
+            let Some(pane) = core.navigate(target, back, self.active_pane) else { return };
+            self.active_pane = pane;
+            let Some((row, col)) = core.selection.focus else { return };
+            self.selected_cell = core.source_row(row).zip(core.source_col(col));
+            (row, col)
+        };
+        self.cell_menu = None;
+        self.copy_feedback = None;
+        grids.reveal(self.prefs.view_mode, self.active_pane, row, col, cx);
+        if target == Navigation::Difference || !self.search_input.focus_handle(cx).is_focused(window) {
+            window.focus(&grids.active_table(self.prefs.view_mode, self.active_pane).focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -4622,23 +6342,7 @@ impl App {
                 .map(|(sr, sc)| (nr, nc, sr, sc))
         };
         if let Some((nr, nc, sr, sc)) = moved {
-            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
-            match self.view_mode {
-                DiffViewMode::Unified => {
-                    grids.unified.update(cx, |table, cx| {
-                        table.scroll_to_row(nr, cx);
-                        table.scroll_to_col(nc + 1, cx);
-                    });
-                }
-                DiffViewMode::Split => {
-                    for entity in [&grids.split_left, &grids.split_right] {
-                        entity.update(cx, |table, cx| {
-                            table.scroll_to_row(nr, cx);
-                            table.scroll_to_col(nc + 1, cx);
-                        });
-                    }
-                }
-            }
+            grids.reveal(self.prefs.view_mode, self.active_pane, nr, nc, cx);
             self.selected_cell = Some((sr, sc));
             cx.notify();
             true
@@ -4647,12 +6351,66 @@ impl App {
         }
     }
 
+    fn on_navigation_key(&mut self, stroke: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing_folder || matches!(self.export, ExportState::Choosing) { return; }
+        let key = stroke.key.as_str();
+        if !matches!(key, "shift" | "control" | "alt" | "platform") {
+            self.pending_search = None;
+        }
+        if key == "escape" && let Some(popup) = &self.column_chooser {
+            if !popup.search_input.read(cx).is_composing() {
+                if matches!(popup.mode, ChooserMode::Visibility) {
+                    self.close_column_chooser(cx);
+                } else {
+                    self.dismiss_comparison_panel(window, cx);
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+            return;
+        }
+        if self.grids.is_none() || self.cell_menu.is_some() || self.other_input_active(window, cx)
+            || stroke.modifiers.alt || self.search_input.read(cx).is_composing()
+        {
+            return;
+        }
+        let ctrl = stroke.modifiers.control || stroke.modifiers.platform;
+        let shift = stroke.modifiers.shift;
+        if ctrl && !shift && key.eq_ignore_ascii_case("f") {
+            self.search_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        } else if !ctrl && (key == "f3" || (key == "enter" && self.search_input.focus_handle(cx).is_focused(window))) {
+            self.jump(Navigation::Search, shift, window, cx);
+        } else if !ctrl && key == "escape" && (self.search_input.focus_handle(cx).is_focused(window)
+            || !self.search_input.read(cx).value().is_empty())
+        {
+            self.clear_search(window, cx);
+        } else if !ctrl && key == "f7" {
+            self.jump(Navigation::Difference, shift, window, cx);
+        } else if ctrl && shift && key.eq_ignore_ascii_case("d") {
+            self.toggle_only_diffs(cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+    }
+
+    fn other_input_active(&self, window: &Window, cx: &GpuiApp) -> bool {
+        self.choosing_folder || self.filter_popup.is_some() || self.column_chooser.is_some()
+            || self.tolerance_input.focus_handle(cx).is_focused(window)
+            || self.sides.iter().any(|side| side.select.focus_handle(cx).is_focused(window) || side.select.read(cx).is_open())
+    }
+
     fn on_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.choosing_folder || matches!(self.export, ExportState::Choosing) { return; }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             if self.cell_menu.is_some() {
@@ -4661,8 +6419,6 @@ impl App {
                 return;
             }
             if self.column_chooser.is_some() {
-                self.close_column_chooser(cx);
-                cx.stop_propagation();
                 return;
             }
             if self.filter_popup.is_some() {
@@ -4678,28 +6434,23 @@ impl App {
                 return;
             }
         }
-        if self.filter_popup.is_some()
-            || self.column_chooser.is_some()
-            || self.tolerance_input.focus_handle(cx).is_focused(window)
-            || self.sides[0].select.focus_handle(cx).is_focused(window)
-            || self.sides[1].select.focus_handle(cx).is_focused(window)
-        {
+        if self.other_input_active(window, cx) || self.search_input.focus_handle(cx).is_focused(window) {
             return;
         }
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let alt = event.keystroke.modifiers.alt;
+        let shift = event.keystroke.modifiers.shift;
         let Some((has_sel, focused_pane)) = self.grids.as_ref().map(|grids| {
             let has_sel = {
                 let core = grids.core.borrow();
                 core.selection
                     .has_selection(core.visible_rows.len(), core.visible_cols.len())
             };
-            let focused_pane = grids.focused_pane(self.view_mode, window, cx);
+            let focused_pane = grids.focused_pane(self.prefs.view_mode, window, cx);
             (has_sel, focused_pane)
         }) else {
             return;
         };
-        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-        let alt = event.keystroke.modifiers.alt;
-        let shift = event.keystroke.modifiers.shift;
         if ctrl && !alt && key.eq_ignore_ascii_case("c") {
             if has_sel {
                 let mode = focused_pane
@@ -4917,15 +6668,32 @@ impl App {
             }
             grids.refresh_all(cx);
         }
+        self.schedule_search(cx);
     }
 
     fn clear_side(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.sides[side].select.update(cx, |select, cx| select.set_value(None, window, cx));
-        self.start_compare(window, cx);
+        if self.sides[side].selected(cx).is_some() {
+            self.sides[side].select.update(cx, |select, cx| select.set_value(None, window, cx));
+            self.start_compare(window, cx);
+        } else {
+            self.set_folder(side, None, Vec::new(), window, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_folder(&mut self, side: usize, dir: Option<PathBuf>, files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sides[side].dir != dir {
+            self.batch = BatchState::default();
+        }
+        if self.prefs.directories[side] != dir {
+            self.prefs.directories[side].clone_from(&dir);
+            self.settings.schedule(&self.prefs, cx);
+        }
+        self.sides[side].set_folder(dir, files, window, cx);
     }
 
     fn choose_folder(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing_folder { return; }
+        if self.choosing_folder || matches!(self.export, ExportState::Choosing) { return; }
         self.choosing_folder = true;
         cx.notify();
         let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -4953,23 +6721,13 @@ impl App {
                 match result {
                     Ok(Some((dir, files))) => {
                         let empty = files.is_empty();
-                        let side = &mut this.sides[side];
-                        side.dir = Some(dir);
-                        side.files = files;
-                        side.select.update(cx, |select, cx| {
-                            select.set_value(None, window, cx);
-                            select.set_items(side.files.iter().enumerate().map(|(i, path)| {
-                                SelectItem::new(i.to_string(), file_name(path))
-                            }), cx);
-                        });
+                        this.set_folder(side, Some(dir), files, window, cx);
                         if this.sides.iter().any(|s| s.selected(cx).is_some()) {
                             this.start_compare(window, cx);
                         } else {
-                            this.compare_gen += 1;
-                            this.comparing = false;
                             this.compared_paths = (None, None);
                             this.watched_stamps = (None, None);
-                            this.clear_grid();
+                            this.clear_grid(window, cx);
                             this.status = if empty {
                                 "该文件夹下未找到 SAS7BDAT 文件".into()
                             } else {
@@ -4985,15 +6743,167 @@ impl App {
         }).detach();
     }
 
+    fn can_export(&self, batch: bool) -> bool {
+        if self.export.busy() || self.choosing_folder { return false; }
+        if batch {
+            self.batch.complete()
+        } else {
+            self.grids.is_some() && !self.comparison.running() && self.tolerance_error.is_none()
+        }
+    }
+
+    fn export_excel(&mut self, batch: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_export(batch) { return; }
+        let (report, suggested) = if batch {
+            let Some(report) = ExcelReport::batch(&self.batch) else { return };
+            (report, "SAS-批量比较.xlsx")
+        } else {
+            let Some(grids) = &self.grids else { return };
+            let paths = [self.compared_paths.0.clone(), self.compared_paths.1.clone()];
+            (ExcelReport::current(&grids.core.borrow(), paths), "SAS-当前视图.xlsx")
+        };
+        let dir = self.sides.iter().find_map(|side| side.dir.as_deref()).unwrap_or(Path::new(""));
+        self.pending_search = None;
+        self.export = ExportState::Choosing;
+        cx.notify();
+        let receiver = cx.prompt_for_new_path(dir, Some(suggested));
+        cx.spawn_in(window, async move |view, cx| {
+            let state = match receiver.await {
+                Ok(Ok(Some(path))) => {
+                    if view.update_in(cx, |this, _, cx| {
+                        this.export = ExportState::Writing;
+                        cx.notify();
+                    }).is_err() { return; }
+                    let result = cx.background_executor().spawn(async move { report.save(&path) }).await;
+                    match result {
+                        Ok(path) => ExportState::Saved(path),
+                        Err(e) => ExportState::Failed(e.to_string()),
+                    }
+                }
+                Ok(Ok(None)) => ExportState::Idle,
+                Ok(Err(e)) => ExportState::Failed(format!("无法选择保存位置：{e}")),
+                Err(_) => ExportState::Failed("保存对话框未返回结果".into()),
+            };
+            let _ = view.update_in(cx, |this, _, cx| {
+                this.export = state;
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn export_feedback(&self, theme: &UiTheme, cx: &Context<Self>) -> Option<AnyElement> {
+        let colors = &theme.colors;
+        let (message, color) = match &self.export {
+            ExportState::Idle => return None,
+            ExportState::Choosing => ("请选择 Excel 保存位置…".into(), colors.info),
+            ExportState::Writing => ("正在后台导出 Excel…".into(), colors.info),
+            ExportState::Saved(path) => (format!("Excel 已保存：{}", path.display()), colors.info),
+            ExportState::Failed(e) => (format!("Excel 导出失败：{e}"), colors.destructive),
+        };
+        Some(div().flex().items_center().text_xs().gap(px(4.))
+            .child(div().id("export-message").flex_1().min_w_0().max_h(px(38.)).overflow_y_scroll().text_color(color).child(message))
+            .when(matches!(self.export, ExportState::Saved(_)), |el| el.child(
+                Button::new("reveal-report").size(ButtonSize::Xs).variant(ButtonVariant::Outline).label("定位文件")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let ExportState::Saved(path) = &this.export { cx.reveal_path(path); }
+                    }))))
+            .when(!self.export.busy(), |el| el.child(
+                Button::new("dismiss-export").size(ButtonSize::Xs).variant(ButtonVariant::Ghost).label("关闭")
+                    .on_click(cx.listener(|this, _, _, cx| { this.export = ExportState::Idle; cx.notify(); }))))
+            .into_any_element())
+    }
+
+    fn batch_keys(&self) -> Vec<String> {
+        self.grids.as_ref().map(|g| self.comparison.keys(&g.core.borrow().data.keys).to_vec()).unwrap_or_default()
+    }
+
+    fn start_batch(&mut self, use_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let [Some(left), Some(right)] = self.sides.each_ref().map(|s| s.dir.clone()) else { return };
+        if self.batch.task.is_some() || self.comparison.running() || self.tolerance_error.is_some() { return; }
+        let options = BatchOptions {
+            tolerance: self.prefs.numeric_tolerance,
+            keys: if use_keys { self.batch_keys() } else { Vec::new() },
+        };
+        if let Some(popup) = &mut self.column_chooser {
+            popup.page = 0;
+            popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+        }
+        self.batch = BatchState {
+            options: options.clone(), message: "正在扫描两个文件夹…".into(), ..Default::default()
+        };
+        let background = cx.background_executor().clone();
+        self.batch.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let scan = background.spawn(async move {
+                let files = [list_sas_files(&left)?, list_sas_files(&right)?];
+                Ok::<_, String>(pair_sas_files(files))
+            }).await;
+            let total = scan.as_ref().map_or(0, Vec::len);
+            if let Ok(pairs) = scan.as_ref() {
+                for pair in pairs {
+                    let name = pair.name();
+                    if view.update_in(cx, |this, _, cx| {
+                        this.batch.total = total;
+                        this.batch.message = format!("正在比较：{name}");
+                        cx.notify();
+                    }).is_err() { return; }
+                    // Keep only one pair of source datasets in memory at a time.
+                    let pair = BatchPair { paths: pair.paths.clone(), ambiguous: pair.ambiguous };
+                    let config = options.clone();
+                    let result = background.spawn(async move { BatchResult::run(pair, &config) }).await;
+                    if view.update_in(cx, |this, _, cx| {
+                        this.batch.results.push(Arc::new(result));
+                        cx.notify();
+                    }).is_err() { return; }
+                }
+            }
+            let _ = view.update_in(cx, |this, _, cx| {
+                this.batch.task = None;
+                this.batch.message = match scan {
+                    Err(e) => e,
+                    Ok(_) if total == 0 => "两侧均未找到 SAS7BDAT 文件".into(),
+                    Ok(_) => "比较完成 · 点击查看可打开当前磁盘文件".into(),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn open_batch_result(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.batch.results.get(index) else { return };
+        if row.outcome.is_err() || self.batch.options.tolerance != self.prefs.numeric_tolerance || self.tolerance_error.is_some() { return; }
+        let mut indices = [None, None];
+        for (i, path) in row.pair.paths.iter().enumerate() {
+            if let Some(path) = path {
+                let Some(index) = self.sides[i].files.iter().position(|p| p == path) else {
+                    self.batch.message = "列表已变化，请重新选择文件夹或重新比较".into();
+                    cx.notify();
+                    return;
+                };
+                indices[i] = Some(index.to_string());
+            }
+        }
+        let keys = if indices.contains(&None) { Vec::new() } else { self.batch.options.keys.clone() };
+        self.close_column_chooser(cx);
+        window.blur(cx);
+        for (side, index) in self.sides.iter().zip(indices) {
+            side.select.update(cx, |s, cx| s.set_value(index.map(Into::into), window, cx));
+        }
+        // Opening a batch item starts with all columns/rows, even for the previously selected pair.
+        self.clear_grid(window, cx);
+        self.compare_with_keys(Some(keys), window, cx);
+    }
+
     fn start_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compare_with_keys(None, window, cx);
+    }
+
+    fn compare_with_keys(&mut self, keys: Option<Vec<String>>, window: &mut Window, cx: &mut Context<Self>) {
         let left = self.sides[0].selected(cx).cloned();
         let right = self.sides[1].selected(cx).cloned();
-        self.compare_gen += 1;
-        let generation = self.compare_gen;
 
         if left.is_none() && right.is_none() {
-            self.clear_grid();
-            self.comparing = false;
+            self.clear_grid(window, cx);
             self.compared_paths = (None, None);
             self.watched_stamps = (None, None);
             self.status = "选择任意一侧 SAS 文件即可自动比较".into();
@@ -5003,14 +6913,21 @@ impl App {
 
         let same_paths = self.compared_paths == (left.clone(), right.clone());
         if !same_paths {
-            self.clear_grid();
+            self.clear_grid(window, cx);
             self.compared_paths = (left.clone(), right.clone());
         }
-        self.comparing = true;
+        let options = self.grids.as_ref().map(|g| g.core.borrow().view_options()).unwrap_or_default();
+        let generation = self.comparison.begin(keys, &options.keys);
+        let requested_keys = self.comparison.keys(&options.keys).to_vec();
+        let mut cached = if self.comparison.reading_files {
+            None
+        } else {
+            self.grids.as_ref().map(|g| (self.watched_stamps, g.core.borrow().data.clone()))
+        };
         self.status = "正在读取并比较数据…".into();
         cx.notify();
 
-        let tolerance = self.numeric_tolerance;
+        let tolerance = self.prefs.numeric_tolerance;
         let background = cx.background_executor().clone();
         cx.spawn_in(window, async move |view, cx| {
             let mut attempt = 0;
@@ -5018,12 +6935,19 @@ impl App {
                 attempt += 1;
                 let left_path = left.clone();
                 let right_path = right.clone();
+                let mut options = options.clone();
+                options.keys.clone_from(&requested_keys);
+                let reuse = cached.take();
                 let (stamps, result) = background.spawn(async move {
+                    if let Some((stamps, mut data)) = reuse {
+                        data.configure(options.hidden, options.keys);
+                        return (stamps, Ok(GridCore::new(data, options.filters, options.only_diffs)));
+                    }
                     let stamps = (
                         left_path.as_deref().and_then(file_stamp),
                         right_path.as_deref().and_then(file_stamp),
                     );
-                    let result = compare_files(left_path.as_deref(), right_path.as_deref(), tolerance);
+                    let result = compare_files(left_path.as_deref(), right_path.as_deref(), tolerance, options);
                     (stamps, result)
                 }).await;
                 if result.is_ok() || attempt >= 3 {
@@ -5032,18 +6956,17 @@ impl App {
                 background.timer(Duration::from_millis(450)).await;
             };
             let _ = view.update_in(cx, |this, window, cx| {
-                if this.compare_gen != generation {
+                if !this.comparison.finish(generation) {
                     return;
                 }
-                this.comparing = false;
                 this.watched_stamps = stamps;
                 match result {
-                    Ok(mut data) => {
-                        if data.numeric_tolerance.to_bits() != this.numeric_tolerance.to_bits() {
-                            data.set_tolerance(this.numeric_tolerance);
+                    Ok(mut prepared) => {
+                        if prepared.data.numeric_tolerance.to_bits() != this.prefs.numeric_tolerance.to_bits() {
+                            prepared.set_tolerance(this.prefs.numeric_tolerance);
                         }
                         if same_paths && let Some(grids) = &this.grids {
-                            grids.core.borrow_mut().replace_data(data);
+                            grids.core.borrow_mut().install_refresh(prepared, &options);
                             this.refresh_after_rebuild(cx);
                         } else {
                             let app_handle = cx.entity().downgrade();
@@ -5064,7 +6987,7 @@ impl App {
                                     this.set_column_hidden(&upper, true, cx);
                                 });
                             });
-                            let core = Rc::new(RefCell::new(GridCore::new(data)));
+                            let core = Rc::new(RefCell::new(prepared));
                             let make_table = |pane: GridPane, window: &mut Window, cx: &mut Context<Self>| {
                                 let core = core.clone();
                                 let on_open_filter = on_open_filter.clone();
@@ -5188,16 +7111,22 @@ impl App {
                             );
                             this.selected_cell = None;
                             this.cell_menu = None;
-                            this.column_chooser = None;
-                            this.column_chooser_sub = None;
+                            if !matches!(this.column_chooser.as_ref().map(|p| &p.mode), Some(ChooserMode::Batch { .. })) {
+                                this.column_chooser = None;
+                                this.column_chooser_sub = None;
+                            }
                             this.filter_popup = None;
                             this.filter_sub = None;
                             this.split_scroll_v = px(0.);
                             this.split_scroll_h = px(0.);
-                            this.active_pane = match this.view_mode {
+                            this.active_pane = match this.prefs.view_mode {
                                 DiffViewMode::Unified => GridPane::Unified,
                                 DiffViewMode::Split => GridPane::SplitLeft,
                             };
+                            if window.focused(cx).is_none() {
+                                let table = if this.prefs.view_mode == DiffViewMode::Split { &split_left } else { &unified };
+                                window.focus(&table.focus_handle(cx), cx);
+                            }
                             this.grids = Some(GridViews {
                                 core,
                                 unified,
@@ -5208,7 +7137,7 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        this.clear_grid();
+                        this.clear_grid(window, cx);
                         this.status = error;
                     }
                 }
@@ -5228,7 +7157,7 @@ impl App {
                         [this.sides[0].files.clone(), this.sides[1].files.clone()],
                         (this.sides[0].selected(cx).cloned(), this.sides[1].selected(cx).cloned()),
                         this.watched_stamps,
-                        this.comparing,
+                        this.comparison.running(),
                         [this.sides[0].select.read(cx).is_open(), this.sides[1].select.read(cx).is_open()],
                     ))
                 else {
@@ -5310,7 +7239,7 @@ impl App {
                         changed_ui = true;
                     }
                     if stamps_changed
-                        && !this.comparing
+                        && !this.comparison.running()
                         && (this.sides[0].selected(cx).cloned(), this.sides[1].selected(cx).cloned()) == selected
                     {
                         this.start_compare(window, cx);
@@ -5368,6 +7297,8 @@ fn load_dataset(path: &Path) -> Result<Dataset, String> {
     let source = SasDataset::open(path).map_err(|error| format!("无法打开 {}：{error}", path.display()))?;
     let encoding = sas_encoding(source.metadata().encoding.as_deref());
     let mut data = Dataset {
+        metadata: Some(source.metadata().clone()),
+        variables: source.columns().to_vec(),
         names: source.columns().iter().map(|column| column.name().to_owned()).collect(),
         formats: source
             .columns()
@@ -5393,9 +7324,10 @@ fn load_dataset(path: &Path) -> Result<Dataset, String> {
             match column {
                 ColumnBuffer::F64(buffer) => target.extend(buffer.values.iter().copied().map(Cell::number)),
                 ColumnBuffer::RawBytes(buffer) => {
+                    target.reserve(batch.row_count);
+                    let text_encoding = if meta.logical_type == LogicalType::String { encoding } else { None };
                     for offsets in buffer.offsets.windows(2) {
                         let bytes = &buffer.data[offsets[0] as usize..offsets[1] as usize];
-                        let text_encoding = if meta.logical_type == LogicalType::String { encoding } else { None };
                         target.push(character_cell(bytes, text_encoding));
                     }
                 }
@@ -5412,7 +7344,8 @@ fn compare_files(
     left: Option<&Path>,
     right: Option<&Path>,
     tolerance: f64,
-) -> Result<DiffData, String> {
+    options: ViewOptions,
+) -> Result<GridCore, String> {
     let left = match left {
         Some(path) => load_dataset(path).map_err(|error| format!("左侧：{error}"))?,
         None => Dataset::default(),
@@ -5421,7 +7354,64 @@ fn compare_files(
         Some(path) => load_dataset(path).map_err(|error| format!("右侧：{error}"))?,
         None => Dataset::default(),
     };
-    Ok(DiffData::build_with_tolerance(left, right, tolerance))
+    let data = DiffData::build_configured(left, right, tolerance, options.hidden, options.keys);
+    Ok(GridCore::new(data, options.filters, options.only_diffs))
+}
+
+impl App {
+    fn navigation_bar(&self, core: &GridCore, colors: &gpuicn::UiColors, cx: &mut Context<Self>) -> Div {
+        let focus = core.focus_position();
+        let diff_count = core.differences.len;
+        let search_count = core.matches.len;
+        let has_query = !self.search_input.read(cx).value().is_empty();
+        let jump_button = |id: &'static str, label: &'static str, target, back, disabled| {
+            Button::new(id)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Xs)
+                .label(label)
+                .disabled(disabled)
+                .on_click(cx.listener(move |this, _, window, cx| this.jump(target, back, window, cx)))
+        };
+        let mut bar = div().flex().flex_wrap().items_center().justify_between().gap(px(8.)).text_xs()
+            .child(
+                div().flex().items_center().gap(px(6.))
+                    .child(Button::new("only-diffs")
+                        .variant(if core.only_diffs { ButtonVariant::Default } else { ButtonVariant::Outline })
+                        .size(ButtonSize::Xs)
+                        .label(if core.only_diffs { "✓ 只看差异" } else { "只看差异" })
+                        .aria_label("切换只看差异行 Ctrl+Shift+D")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_only_diffs(cx))))
+                    .when(core.only_diffs, |el| el.child(format!("{} 行", core.visible_rows.len())))
+                    .child(jump_button("prev-diff", "上一处  Shift+F7", Navigation::Difference, true, diff_count == 0))
+                    .child(diff_pill(format!("差异 {}/{diff_count}", core.differences.ordinal(focus)),
+                        colors.muted, colors.muted_foreground))
+                    .child(jump_button("next-diff", "下一处  F7", Navigation::Difference, false, diff_count == 0)),
+            );
+        let status = if self.searching {
+            "搜索中…".to_owned()
+        } else if !has_query {
+            "搜索可见行列的左右值".to_owned()
+        } else if search_count == 0 {
+            "无匹配".to_owned()
+        } else {
+            format!("匹配 {}/{search_count}", core.matches.ordinal(focus))
+        };
+        let disabled = search_count == 0 && !self.searching;
+        bar = bar.child(
+            div().flex().items_center().gap(px(6.))
+                .child(Input::new(&self.search_input)
+                    .aria_label("全表搜索，Enter 下一项，Shift+Enter 上一项")
+                    .w(px(208.)).h(px(26.)).text_xs())
+                .child(div().text_color(colors.muted_foreground).child(status))
+                .when(has_query, |el| {
+                    el.child(jump_button("prev-match", "上一项  Shift+F3", Navigation::Search, true, disabled))
+                        .child(jump_button("next-match", "下一项  F3", Navigation::Search, false, disabled))
+                        .child(Button::new("clear-search").variant(ButtonVariant::Ghost).size(ButtonSize::Xs)
+                            .label("清空").on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))))
+                }),
+        );
+        bar
+    }
 }
 
 impl Render for App {
@@ -5443,8 +7433,8 @@ impl Render for App {
             this.copy_selection(copy_mode, false, window, cx);
         });
         let reset_tolerance = cx.listener(|this, _, window, cx| this.reset_tolerance(window, cx));
-        let switch_unified = cx.listener(|this, _, _, cx| this.set_view_mode(DiffViewMode::Unified, cx));
-        let switch_split = cx.listener(|this, _, _, cx| this.set_view_mode(DiffViewMode::Split, cx));
+        let switch_unified = cx.listener(|this, _, window, cx| this.set_view_mode(DiffViewMode::Unified, window, cx));
+        let switch_split = cx.listener(|this, _, window, cx| this.set_view_mode(DiffViewMode::Split, window, cx));
         let has_left = self.sides[0].selected(cx).is_some();
         let has_right = self.sides[1].selected(cx).is_some();
         let any_selected = has_left || has_right;
@@ -5476,6 +7466,10 @@ impl Render for App {
             }
             None => (None, (0, 0)),
         };
+        // Narrow windows put the toolbar on a separate line below the summary.
+        let narrow = window.viewport_size().width < px(1200.);
+        let small = window.viewport_size().width < px(800.);
+        let compact = self.grids.is_some() && window.viewport_size().height < px(if narrow { 740. } else { 680. });
         let status_bar = match &self.grids {
             Some(grids) => {
                 let core = grids.core.borrow();
@@ -5498,16 +7492,17 @@ impl Render for App {
             }
             None => div().text_color(colors.muted_foreground).child(self.status.clone()).into_any_element(),
         };
-        let hint = if self.comparing {
+        let hint = if self.comparison.running() {
             Some("正在刷新…")
         } else if any_selected {
             Some("已开启本地变动自动刷新")
         } else {
             None
         };
-        let detail_hex_mode = self.detail_hex_mode;
+        let detail_hex_mode = self.prefs.detail_hex_mode;
         let toggle_detail_hex = cx.listener(|this, _, _, cx| {
-            this.detail_hex_mode = !this.detail_hex_mode;
+            this.prefs.detail_hex_mode = !this.prefs.detail_hex_mode;
+            this.settings.schedule(&this.prefs, cx);
             cx.notify();
         });
         let detail = self.grids.as_ref().zip(self.selected_cell).and_then(|(grids, (row, col))| {
@@ -5547,11 +7542,20 @@ impl Render for App {
             .cell_menu
             .as_ref()
             .map(|menu| render_cell_context_menu(menu, window.viewport_size(), &theme, cx));
-        let column_chooser_overlay = self.column_chooser.as_ref().zip(self.grids.as_ref()).map(
-            |(popup, grids)| {
+        let column_chooser_overlay = self.column_chooser.as_ref().map(|popup| {
+                if let ChooserMode::Batch { issues_only, use_keys } = popup.mode {
+                    return self.render_batch(popup, issues_only, use_keys, window.viewport_size(), &theme, cx);
+                }
+                let grids = self.grids.as_ref().expect("grid chooser requires data");
                 let snapshot = {
                     let core = grids.core.borrow();
                     let data = &core.data;
+                    match &popup.mode {
+                        ChooserMode::Keys(keys) => return render_key_chooser(popup, keys, data, window.viewport_size(), &theme, cx),
+                        ChooserMode::Metadata { .. } => return render_metadata(popup, &data.properties, window.viewport_size(), &theme, palette, cx),
+                        ChooserMode::Visibility => {}
+                        ChooserMode::Batch { .. } => unreachable!(),
+                    }
                     ColumnChooserSnapshot {
                         total_cols: data.columns.len(),
                         visible_total: data.visible_column_count(),
@@ -5574,12 +7578,12 @@ impl Render for App {
                     &theme,
                     palette,
                     cx,
-                )
+                ).into_any_element()
             },
         );
-        let column_chooser_open = self.column_chooser.is_some();
+        let column_chooser_open = matches!(self.column_chooser.as_ref().map(|p| &p.mode), Some(ChooserMode::Visibility));
         let toggle_column_chooser = cx.listener(|this, event: &ClickEvent, window, cx| {
-            this.toggle_column_chooser(event.position(), window, cx);
+            this.toggle_column_chooser(ChooserMode::Visibility, event.position(), window, cx);
         });
         let update_button = update_title_button(
             &self.update,
@@ -5604,6 +7608,7 @@ impl Render for App {
         );
         div().relative().size_full().flex().flex_col()
             .bg(colors.background).text_color(colors.foreground)
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.pending_search = None))
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.end_cell_drag(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_cell_drag(cx)))
             .capture_key_down(cx.listener(Self::on_capture_key_down))
@@ -5627,14 +7632,15 @@ impl Render for App {
                             .when(cfg!(target_os = "windows"), |el| el.occlude())
                             .child(update_button),
                     )
-                    .child(theme_switcher(appearance, &theme)),
+                    .child(theme_switcher(appearance, &theme, cx)),
             )
             .child(
                 div().flex_1().min_h_0().flex().flex_col().gap(px(12.)).p(px(16.))
+                    .when(compact, |el| el.gap(px(5.)).p(px(6.)))
                     .children(update_banner)
                     .child(div().flex().gap(px(12.))
-                        .child(folder_card("左侧数据集", &self.sides[0], true, has_left, self.choosing_folder, colors.card, colors.border, palette, browse_left, clear_left))
-                        .child(folder_card("右侧数据集", &self.sides[1], false, has_right, self.choosing_folder, colors.card, colors.border, palette, browse_right, clear_right)))
+                        .child(folder_card("左侧数据集", &self.sides[0], true, has_left, self.choosing_folder, compact, colors.card, colors.border, palette, browse_left, clear_left))
+                        .child(folder_card("右侧数据集", &self.sides[1], false, has_right, self.choosing_folder, compact, colors.card, colors.border, palette, browse_right, clear_right)))
                     .child(
                         div()
                             .flex()
@@ -5642,13 +7648,30 @@ impl Render for App {
                             .items_center()
                             .justify_between()
                             .gap(px(12.))
-                            .child(div().flex_1().min_w_0().child(status_bar))
+                            .when(compact, |el| el.gap(px(4.)))
+                            .child(div().id("diff-summary").min_w_0()
+                                .when(self.grids.is_some(), |el| el.max_h(px(if compact { 56. } else { 96. })).overflow_y_scroll())
+                                .when(narrow, |el| el.w_full())
+                                .when(!narrow, |el| el.flex_1())
+                                .when(!matches!(self.column_chooser.as_ref().map(|p| &p.mode), Some(ChooserMode::Batch { .. })), |el| {
+                                    el.children(self.export_feedback(&theme, cx))
+                                })
+                                .when(narrow && self.comparison.running() && self.grids.is_some(), |el| {
+                                    el.child(div().text_xs().text_color(colors.info).child("正在刷新…"))
+                                })
+                                .when_some(self.tolerance_error.filter(|_| narrow), |el, err| {
+                                    el.child(div().text_xs().text_color(colors.destructive).child(err))
+                                })
+                                .when_some(self.settings.notice, |el, msg| {
+                                    el.child(div().text_xs().text_color(colors.warning).child(msg))
+                                })
+                                .child(status_bar))
                             .child(
                                 div()
                                     .flex()
                                     .flex_shrink_0()
                                     .items_center()
-                                    .gap(px(8.))
+                                    .gap(px(if narrow { 4. } else { 8. }))
                                     .child(
                                         div()
                                             .flex()
@@ -5659,18 +7682,18 @@ impl Render for App {
                                                     .flex_shrink_0()
                                                     .text_xs()
                                                     .text_color(colors.muted_foreground)
-                                                    .child("数值精度 <"),
+                                                    .child(if small { "精度 <" } else { "数值精度 <" }),
                                             )
                                             .child(
                                                 Input::new(&self.tolerance_input)
                                                     .aria_label("数值比较精度")
-                                                    .w(px(124.))
+                                                    .w(px(if narrow { 88. } else { 124. }))
                                                     .h(px(26.))
                                                     .text_xs()
                                                     .invalid(self.tolerance_error.is_some()),
                                             )
                                             .when(
-                                                self.numeric_tolerance > 0.0 || self.tolerance_error.is_some(),
+                                                self.prefs.numeric_tolerance > 0.0 || self.tolerance_error.is_some(),
                                                 |el| {
                                                     el.child(
                                                         Button::new("reset-tolerance")
@@ -5681,7 +7704,7 @@ impl Render for App {
                                                     )
                                                 },
                                             )
-                                            .when_some(self.tolerance_error, |el, err| {
+                                            .when_some(self.tolerance_error.filter(|_| !narrow), |el, err| {
                                                 el.child(
                                                     div()
                                                         .text_xs()
@@ -5690,8 +7713,34 @@ impl Render for App {
                                                 )
                                             }),
                                     )
+                                    .when_some(self.grids.as_ref(), |el, grids| {
+                                        let core = grids.core.borrow();
+                                        let data = &core.data;
+                                        let count = self.comparison.keys(&data.keys).len();
+                                        let label = if count == 0 { "主键".to_owned() } else { format!("主键 ({count})") };
+                                        let changes = data.properties.has_changes();
+                                        let variables = data.properties.changed_variables > 0 || data.properties.changed_fields == 0;
+                                        el.child(Button::new("choose-keys").size(ButtonSize::Xs)
+                                            .variant(if count > 0 { ButtonVariant::Default } else { ButtonVariant::Outline })
+                                            .label(label).aria_label("选择单列或组合主键")
+                                            .disabled(count == 0 && !data.columns.iter().any(|c| c.left.is_some() && c.right.is_some()))
+                                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                                let Some(grids) = &this.grids else { return };
+                                                let keys = this.comparison.keys(&grids.core.borrow().data.keys).to_vec();
+                                                this.toggle_column_chooser(ChooserMode::Keys(keys), event.position(), window, cx);
+                                            })))
+                                            .child(Button::new("inspect-metadata").size(ButtonSize::Xs)
+                                                .variant(ButtonVariant::Outline).aria_label("比较数据集元数据和变量属性")
+                                                .label(if changes { "元数据 ≠" } else { "元数据" })
+                                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                                    let mode = ChooserMode::Metadata { variables, differences: false };
+                                                    this.toggle_column_chooser(mode, event.position(), window, cx);
+                                                })))
+                                    })
                                     .when_some(column_counts, |el, (visible_cols, total_cols, hidden_cols)| {
-                                        let label = if hidden_cols > 0 {
+                                        let label = if small {
+                                            "列".to_owned()
+                                        } else if hidden_cols > 0 {
                                             format!("列 ({visible_cols}/{total_cols})")
                                         } else {
                                             format!("列 ({total_cols})")
@@ -5725,13 +7774,27 @@ impl Render for App {
                                                 ),
                                         )
                                     })
+                                    .child(Button::new("compare-folders").variant(ButtonVariant::Outline).size(ButtonSize::Xs)
+                                        .label(if self.batch.task.is_some() { "批量中…" } else if small { "批量" } else { "批量比较" })
+                                        .aria_label("批量比较左右文件夹的同名 SAS 文件")
+                                        .disabled(self.choosing_folder || self.sides.iter().any(|s| s.dir.is_none()))
+                                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                            let mode = ChooserMode::Batch { issues_only: false, use_keys: !this.batch.options.keys.is_empty() };
+                                            this.toggle_column_chooser(mode, event.position(), window, cx);
+                                        })))
+                                    .when(self.grids.is_some(), |el| el.child(Button::new("export-current")
+                                        .variant(ButtonVariant::Outline).size(ButtonSize::Xs)
+                                        .label(if small { "Excel" } else { "导出 Excel" })
+                                        .aria_label("导出当前可见行列的差异和全部属性差异")
+                                        .disabled(!self.can_export(false))
+                                        .on_click(cx.listener(|this, _, window, cx| this.export_excel(false, window, cx)))))
                                     .child(view_mode_switcher(
-                                        self.view_mode,
+                                        self.prefs.view_mode,
                                         &theme,
                                         switch_unified,
                                         switch_split,
                                     ))
-                                    .children(hint.map(|text| {
+                                    .children(hint.filter(|_| !narrow).map(|text| {
                                         div()
                                             .flex_shrink_0()
                                             .text_xs()
@@ -5740,8 +7803,9 @@ impl Render for App {
                                     })),
                             ),
                     )
+                    .children(self.grids.as_ref().map(|grids| self.navigation_bar(&grids.core.borrow(), &colors, cx)))
                     .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(match &self.grids {
-                        Some(grids) => match self.view_mode {
+                        Some(grids) => match self.prefs.view_mode {
                             DiffViewMode::Unified => DataTable::new(&grids.unified)
                                 .accessibility_label("SAS 数据集差异表")
                                 .into_any_element(),
@@ -5817,7 +7881,7 @@ impl Render for App {
                         },
                         None => div().size_full().flex().items_center().justify_center()
                             .rounded(px(8.)).border_1().border_color(colors.border)
-                            .text_color(colors.muted_foreground).child(if self.comparing {
+                            .text_color(colors.muted_foreground).child(if self.comparison.running() {
                                 "正在比较…"
                             } else { "选择任意一侧 SAS 文件后将自动比较" }).into_any_element(),
                     }))
@@ -5864,10 +7928,10 @@ impl Render for App {
                                     }),
                             )
                             .child(div().flex().gap(px(12.))
-                                .child(value_detail("left-value-detail", left_title, left_side, true, diff, detail_hex_mode, palette, &colors, mono_font.clone()))
-                                .child(value_detail("right-value-detail", right_title, right_side, false, diff, detail_hex_mode, palette, &colors, mono_font.clone())))
+                                .child(value_detail("left-value-detail", left_title, left_side, true, diff, detail_hex_mode, compact, palette, &colors, mono_font.clone()))
+                                .child(value_detail("right-value-detail", right_title, right_side, false, diff, detail_hex_mode, compact, palette, &colors, mono_font.clone())))
                     }))
-                    .child(legend_bar(palette, colors.muted_foreground)),
+                    .when(!compact, |el| el.child(legend_bar(palette, colors.muted_foreground))),
             )
             .when_some(filter_overlay, |root, overlay| root.child(overlay))
             .when_some(column_chooser_overlay, |root, overlay| root.child(overlay))
@@ -6301,7 +8365,7 @@ fn segmented_control(
         }))
 }
 
-fn theme_switcher(current: Appearance, theme: &UiTheme) -> impl IntoElement {
+fn theme_switcher(current: Appearance, theme: &UiTheme, cx: &Context<App>) -> impl IntoElement {
     let options = [
         ("theme-light", "浅色", "icons/lucide/sun.svg", 60.0, Appearance::Light),
         ("theme-dark", "深色", "icons/lucide/moon.svg", 60.0, Appearance::Dark),
@@ -6325,10 +8389,7 @@ fn theme_switcher(current: Appearance, theme: &UiTheme) -> impl IntoElement {
             label,
             icon: Some(icon),
             width,
-            on_click: Box::new(move |_, _, cx| {
-                UiTheme::set_appearance(cx, target);
-                fix_table_selection_overlay(cx);
-            }),
+            on_click: Box::new(cx.listener(move |this, _, _, cx| this.set_appearance(target, cx))),
         })
         .collect();
     segmented_control("theme-segmented-thumb", items, active_index, theme)
@@ -6363,6 +8424,317 @@ fn view_mode_switcher(
         },
     ];
     segmented_control("view-mode-segmented-thumb", items, active_index, theme)
+}
+
+struct ComparisonPanel {
+    title: String,
+    width: f32,
+    header: Div,
+    rows: Vec<AnyElement>,
+    pages: usize,
+    actions: Div,
+}
+
+impl ComparisonPanel {
+    fn render(
+        self, popup: &ColumnChooserPopup, viewport: gpui_kit::Size<Pixels>, theme: &UiTheme, cx: &mut Context<App>,
+    ) -> AnyElement {
+        let colors = &theme.colors;
+        let width = self.width.min(f32::from(viewport.width) - 32.);
+        let height = 650_f32.min(f32::from(viewport.height) - 64.);
+        let pages = self.pages.max(1);
+        let page = popup.page.min(pages - 1);
+        let page_button = |id: &'static str, label: &'static str, target: usize| {
+            Button::new(id).variant(ButtonVariant::Ghost).size(ButtonSize::Xs).label(label)
+                .disabled(target == page || target >= pages)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(popup) = &mut this.column_chooser {
+                        popup.page = target;
+                        popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    }
+                }))
+        };
+        let panel = div().id("comparison-panel").absolute().occlude()
+            .left(px((f32::from(viewport.width) - width) / 2.))
+            .top(px((f32::from(viewport.height) - height) / 2. + 12.))
+            .w(px(width)).h(px(height)).p(px(14.)).flex().flex_col().gap(px(8.)).text_xs()
+            .bg(colors.popover).text_color(colors.popover_foreground).border_1().border_color(colors.border)
+            .rounded(theme.radius.lg).shadow(theme.shadows.lg.to_vec())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(div().flex().flex_shrink_0().items_center().gap(px(12.))
+                .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.title))
+                .child(Input::new(&popup.search_input).aria_label("搜索属性或列名").w(px(210.)).h(px(28.)).text_xs()))
+            .child(self.header.flex_shrink_0())
+            .child(div().relative().flex_1().min_h_0().overflow_hidden()
+                .child(div().size_full().id("comparison-list").track_scroll(&popup.scroll_handle).overflow_y_scroll()
+                    .child(div().flex().flex_col().pr(px(12.)).children(self.rows)))
+                .child(scroll_area_scrollbar_for("comparison-scrollbar", &popup.scroll_handle, cx).mode(ScrollbarMode::Always)))
+            .child(div().flex().items_center().flex_shrink_0().gap(px(6.)).pt(px(8.)).border_t_1().border_color(colors.border)
+                .when(pages > 1, |el| el.child(page_button("panel-prev", "上一页", page.saturating_sub(1)))
+                    .child(format!("{} / {pages}", page + 1)).child(page_button("panel-next", "下一页", page + 1)))
+                .child(div().flex_1()).child(self.actions.flex().items_center().gap(px(6.)))
+                .child(Button::new("close-panel").variant(ButtonVariant::Outline).size(ButtonSize::Xs).label("关闭")
+                    .on_click(cx.listener(|this, _, window, cx| this.dismiss_comparison_panel(window, cx)))));
+        deferred(div().id("comparison-backdrop").absolute().inset_0().occlude().bg(rgb(0x000000).opacity(0.20))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.dismiss_comparison_panel(window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.dismiss_comparison_panel(window, cx)))
+            .child(panel)).with_priority(POPUP_PRIORITY).into_any_element()
+    }
+}
+
+impl App {
+    fn render_batch(
+        &self, popup: &ColumnChooserPopup, issues_only: bool, use_keys: bool,
+        viewport: gpui_kit::Size<Pixels>, theme: &UiTheme, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = &theme.colors;
+        let batch = &self.batch;
+        let running = batch.task.is_some();
+        let keys = self.batch_keys();
+        let needle = popup.search.trim().to_lowercase();
+        let matched: Vec<_> = batch.results.iter().enumerate()
+            .filter(|(_, r)| !issues_only || r.has_issue())
+            .filter(|(_, r)| needle.is_empty() || r.pair.name().to_lowercase().contains(&needle)
+                || r.status().contains(&needle) || r.note().to_lowercase().contains(&needle))
+            .collect();
+        let pages = matched.len().div_ceil(MAX_FILTER_LIST_RENDERED);
+        let start = popup.page.min(pages.saturating_sub(1)) * MAX_FILTER_LIST_RENDERED;
+        let mut rows = Vec::new();
+        for (i, result) in matched.into_iter().skip(start).take(MAX_FILTER_LIST_RENDERED) {
+            let fg = if result.outcome.is_err() { colors.destructive } else if result.has_issue() { colors.info }
+                else { colors.muted_foreground };
+            let counts = match &result.outcome {
+                Ok(Some(s)) => format!("行 {}/{} · 差异格 {} · 变量 {} · 属性 {}", s.rows[0], s.rows[1], s.diff_count, s.variables, s.fields),
+                _ => String::new(),
+            };
+            rows.push(div().flex().flex_col().flex_shrink_0().gap(px(3.)).py(px(6.)).border_b_1().border_color(colors.border)
+                .child(div().flex().items_center().gap(px(8.))
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(result.pair.name()))
+                    .child(div().text_color(fg).child(result.status()))
+                    .child(div().text_color(colors.muted_foreground).child(counts))
+                    .child(Button::new(("batch-open", i)).variant(ButtonVariant::Outline).size(ButtonSize::Xs).label("查看")
+                        .disabled(result.outcome.is_err() || batch.options.tolerance != self.prefs.numeric_tolerance || self.tolerance_error.is_some())
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_batch_result(i, window, cx)))))
+                .when(!result.note().is_empty(), |el| el.child(div().text_color(fg).child(result.note().to_owned())))
+                .into_any_element());
+        }
+        if rows.is_empty() && !running {
+            rows.push(div().p(px(12.)).text_color(colors.muted_foreground).child(if batch.results.is_empty() {
+                "点击「开始比较」扫描两侧文件夹。同名文件忽略大小写配对，仅单侧存在的文件单独列出。"
+            } else { "没有匹配的文件" }).into_any_element());
+        }
+        let mut unmatched = 0;
+        let mut errors = 0;
+        let mut changed = 0;
+        for row in &batch.results {
+            match &row.outcome {
+                Ok(None) => unmatched += 1,
+                Err(_) => errors += 1,
+                Ok(Some(s)) => changed += usize::from(s.has_issue()),
+            }
+        }
+        let toggle = |issues_only, use_keys| cx.listener(move |this, _, _, cx| {
+            if let Some(popup) = &mut this.column_chooser {
+                popup.mode = ChooserMode::Batch { issues_only, use_keys };
+                popup.page = 0;
+                popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        });
+        let mut header = div().flex().flex_col().gap(px(5.))
+            .child(div().text_color(colors.muted_foreground).child("仅当前目录 · 比较全部行列，不沿用筛选或隐藏设置 · 文件夹变化后请重新比较"))
+            .child(div().flex().items_center().gap(px(6.))
+                .child(format!("{}/{} · 差异或提示 {changed} · 单侧 {unmatched} · 失败 {errors}", batch.results.len(), batch.total))
+                .child(div().flex_1())
+                .child(Button::new("batch-issues").size(ButtonSize::Xs).variant(if issues_only { ButtonVariant::Default } else { ButtonVariant::Outline })
+                    .label("只看差异和异常").on_click(toggle(!issues_only, use_keys))))
+            .when(!batch.message.is_empty(), |el| el.child(div().id("batch-message").max_h(px(38.)).overflow_y_scroll().text_color(colors.info).child(batch.message.clone())))
+            .children(self.export_feedback(theme, cx));
+        if batch.total > 0 {
+            let mode = if batch.options.keys.is_empty() { "自动对齐".to_owned() } else { format!("主键 {}", batch.options.keys.join(" + ")) };
+            header = header.child(div().max_h(px(38.)).id("batch-config").overflow_y_scroll().child(format!("本批：{mode} · 容差 {}", batch.options.tolerance)));
+            if batch.options.tolerance != self.prefs.numeric_tolerance {
+                header = header.child("容差已更改，请重新比较或恢复原容差后查看。");
+            }
+        }
+        let mut actions = div();
+        if running {
+            actions = actions.child(Button::new("batch-cancel").variant(ButtonVariant::Outline).size(ButtonSize::Xs).label("停止比较")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.batch.task = None;
+                    this.batch.message = "已停止，仅显示已完成的结果".into();
+                    cx.notify();
+                })));
+        } else {
+            if !keys.is_empty() {
+                actions = actions.child(Button::new("batch-keys").size(ButtonSize::Xs)
+                    .variant(if use_keys { ButtonVariant::Default } else { ButtonVariant::Outline })
+                    .label(if use_keys { "✓ 用当前主键" } else { "用当前主键" }).on_click(toggle(issues_only, !use_keys)));
+            }
+            actions = actions.child(Button::new("export-batch").size(ButtonSize::Xs).variant(ButtonVariant::Outline)
+                .label("整批导出 Excel").aria_label("导出全部批量比较结果，不受搜索和分页影响")
+                .disabled(!self.can_export(true))
+                .on_click(cx.listener(|this, _, window, cx| this.export_excel(true, window, cx))));
+            actions = actions.child(Button::new("batch-start").size(ButtonSize::Xs)
+                .label(if batch.complete() { "重新比较" } else { "开始比较" })
+                .disabled(self.tolerance_error.is_some() || self.comparison.running())
+                .on_click(cx.listener(move |this, _, window, cx| this.start_batch(use_keys, window, cx))));
+        }
+        ComparisonPanel { title: "文件夹批量比较".into(), width: 940., header, rows, pages, actions }
+            .render(popup, viewport, theme, cx)
+    }
+}
+
+fn render_key_chooser(
+    popup: &ColumnChooserPopup, keys: &[String], data: &DiffData,
+    viewport: gpui_kit::Size<Pixels>, theme: &UiTheme, cx: &mut Context<App>,
+) -> AnyElement {
+    let colors = &theme.colors;
+    let needle = popup.search.trim().to_lowercase();
+    let matching: Vec<_> = data.columns.iter().filter(|c| c.left.is_some() && c.right.is_some())
+        .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle)).collect();
+    let pages = matching.len().div_ceil(MAX_FILTER_LIST_RENDERED);
+    let start = popup.page.min(pages.saturating_sub(1)) * MAX_FILTER_LIST_RENDERED;
+    let mut rows = Vec::new();
+    for (i, col) in matching.iter().enumerate().skip(start).take(MAX_FILTER_LIST_RENDERED) {
+        let upper = col.name.to_ascii_uppercase();
+        let selected = keys.contains(&upper);
+        let hidden = data.is_upper_hidden(&upper);
+        let hover = colors.accent;
+        rows.push(div().id(("key-option", i)).flex().items_center().flex_shrink_0().h(px(30.)).px(px(8.))
+            .gap(px(8.)).cursor_pointer().rounded(theme.radius.sm)
+            .when(selected, |el| el.bg(colors.info.opacity(0.10))).hover(move |s| s.bg(hover))
+            .child(checkbox_box(selected, false, theme)).child(div().flex_1().child(col.name.clone()))
+            .when(hidden, |el| el.child(div().text_color(colors.muted_foreground).child("已隐藏")))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_key(Some(&upper), cx))).into_any_element());
+    }
+    if rows.is_empty() {
+        rows.push(div().text_color(colors.muted_foreground).child("没有匹配的共同列").into_any_element());
+    }
+    let invalid = keys.iter().any(|k| data.shared_column(k).is_none());
+    let text = if keys.is_empty() { "自动对齐（未选主键）".to_owned() } else { keys.join(" + ") };
+    let mut header = div().flex().flex_col().gap(px(4.))
+        .child(div().text_color(colors.muted_foreground).child("可多选。原值精确匹配，区分缺失标记，不受数值精度或隐藏列影响。"))
+        .child(div().text_color(colors.muted_foreground).child("重复键按出现顺序一一配对，多出的记录保留为单侧行。"))
+        .child(div().id("key-summary").max_h(px(46.)).overflow_y_scroll().text_color(colors.info).child(text));
+    if invalid {
+        header = header.child(div().text_color(colors.destructive).child("部分键列已不存在，请清空后重新选择。"));
+    } else if keys == data.keys && let Some(warning) = data.key_report.warning() {
+        header = header.child(div().text_color(colors.destructive).child(warning));
+        let [left, right] = data.key_report.first_repeat;
+        if left.is_some() || right.is_some() {
+            let label = |row: Option<usize>| row.map_or_else(|| "无".into(), |n| format!("第 {n} 行"));
+            header = header.child(format!("首个重复记录：左 {} / 右 {}", label(left), label(right)));
+        }
+    }
+    let actions = div()
+        .child(Button::new("clear-keys").variant(ButtonVariant::Ghost).size(ButtonSize::Xs).label("清空主键")
+            .disabled(keys.is_empty()).on_click(cx.listener(|this, _, _, cx| this.toggle_key(None, cx))))
+        .child(Button::new("apply-keys").size(ButtonSize::Xs).label("应用").disabled(invalid)
+            .on_click(cx.listener(|this, _, window, cx| this.apply_keys(window, cx))));
+    ComparisonPanel { title: format!("主键对齐 · 已选 {} 列", keys.len()), width: 600., header, rows, pages, actions }
+        .render(popup, viewport, theme, cx)
+}
+
+fn render_metadata(
+    popup: &ColumnChooserPopup, report: &MetadataReport, viewport: gpui_kit::Size<Pixels>,
+    theme: &UiTheme, palette: DiffPalette, cx: &mut Context<App>,
+) -> AnyElement {
+    let ChooserMode::Metadata { variables, differences } = popup.mode else { unreachable!() };
+    let paired = report.present == [true, true];
+    let colors = &theme.colors;
+    let needle = popup.search.trim().to_lowercase();
+    let switch = |variables, differences| cx.listener(move |this, _, _, cx| {
+        if let Some(popup) = &mut this.column_chooser {
+            popup.mode = ChooserMode::Metadata { variables, differences };
+            popup.page = 0;
+            popup.scroll_handle.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }
+    });
+    let variant = |on| if on { ButtonVariant::Default } else { ButtonVariant::Outline };
+    let label = |name: &str, count| if paired { format!("{name} · {count} 项差异") } else { name.to_owned() };
+    let side = |index: usize, title: &'static str| {
+        div().min_w_0().flex_1().child(if report.present[index] { title } else { "未打开" })
+    };
+    let header = div().flex().flex_col().gap(px(8.))
+        .child(div().flex().items_center().gap(px(6.))
+            .child(Button::new("metadata-dataset").size(ButtonSize::Xs).variant(variant(!variables))
+                .label(label("数据集", report.changed_fields)).on_click(switch(false, differences)))
+            .child(Button::new("metadata-variables").size(ButtonSize::Xs).variant(variant(variables))
+                .label(if paired { format!("变量属性 · {} 个变量有差异", report.changed_variables) }
+                    else { format!("变量属性 · {} 列", report.variables.len()) }).on_click(switch(true, differences)))
+            .child(div().flex_1())
+            .when(paired, |el| el.child(Button::new("metadata-differences").size(ButtonSize::Xs)
+                .variant(variant(differences)).label(if differences { "✓ 只看差异" } else { "只看差异" })
+                .on_click(switch(variables, !differences)))))
+        .child(div().flex().items_center().gap(px(8.)).pl(px(8.)).pr(px(20.)).text_color(colors.muted_foreground)
+            .child(div().w(px(144.)).child("属性")).child(side(0, "左侧")).child(side(1, "右侧")));
+    let property_row = |p: &Property, present: [bool; 2]| {
+        let changed = paired && (present != [true, true] || p.differs());
+        let value = |index: usize| {
+            let text = match (&p.values[index], present[index]) {
+                (_, false) => "—".to_owned(),
+                (None, true) => "未设置".to_owned(),
+                (Some(s), true) if s.is_empty() => "（空）".to_owned(),
+                (Some(s), true) => s.clone(),
+            };
+            let fg = if !present[index] || p.values[index].is_none() { colors.muted_foreground }
+                else if !changed { colors.popover_foreground }
+                else if index == 0 { palette.removed_fg } else { palette.added_fg };
+            div().min_w_0().flex_1().text_color(fg).child(text)
+        };
+        div().flex().flex_shrink_0().gap(px(8.)).px(px(8.)).py(px(5.)).border_b_1().border_color(colors.border)
+            .when(changed, |el| el.bg(palette.changed_row_bg))
+            .child(div().w(px(144.)).flex_shrink_0().text_color(if changed { palette.changed_fg } else { colors.muted_foreground })
+                .child(if changed { format!("≠ {}", p.label) } else { p.label.to_owned() }))
+            .child(value(0)).child(value(1)).into_any_element()
+    };
+    let mut rows = Vec::new();
+    let mut pages = 1;
+    if variables {
+        const PAGE_SIZE: usize = 20;
+        let matched: Vec<_> = report.variables.iter()
+            .filter(|v| !differences || v.differs())
+            .filter(|v| needle.is_empty() || v.name.to_lowercase().contains(&needle) || v.fields.iter().any(|p| p.matches(&needle)))
+            .collect();
+        pages = matched.len().div_ceil(PAGE_SIZE);
+        let start = popup.page.min(pages.saturating_sub(1)) * PAGE_SIZE;
+        for variable in matched.into_iter().skip(start).take(PAGE_SIZE) {
+            let (status, fg) = match variable.present {
+                [true, false] if paired => ("仅左", palette.removed_fg),
+                [false, true] if paired => ("仅右", palette.added_fg),
+                _ if paired && variable.differs() => ("属性不同", palette.changed_fg),
+                _ if paired => ("一致", colors.muted_foreground),
+                _ => ("", colors.muted_foreground),
+            };
+            rows.push(div().flex().flex_shrink_0().justify_between().bg(colors.muted).px(px(8.)).py(px(6.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(variable.name.clone()))
+                .child(div().text_color(fg).child(status)).into_any_element());
+            for p in &variable.fields {
+                if !differences || variable.present != [true, true] || p.differs() {
+                    rows.push(property_row(p, variable.present));
+                }
+            }
+        }
+    } else {
+        for p in &report.dataset {
+            if (!differences || p.differs()) && (needle.is_empty() || p.matches(&needle)) {
+                rows.push(property_row(p, report.present));
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push(div().p(px(12.)).text_color(colors.muted_foreground)
+            .child(if differences && needle.is_empty() { "此页没有属性差异" } else { "没有匹配的属性" }).into_any_element());
+    }
+    let title = if paired { "SAS 元数据比较" } else { "SAS 元数据查看" };
+    let actions = div().text_color(colors.muted_foreground).child("包含隐藏列，不计入单元格差异");
+    ComparisonPanel { title: title.into(), width: 920., header, rows, pages, actions }
+        .render(popup, viewport, theme, cx)
 }
 
 struct ColumnChooserSnapshot {
@@ -6593,7 +8965,7 @@ fn render_column_chooser_popup(
                                 div()
                                     .text_xs()
                                     .text_color(colors.muted_foreground)
-                                    .child("隐藏的列不参与 Diff 计算"),
+                                    .child("隐藏列不比较值，主键仍参与对齐"),
                             ),
                     )
                     .child(
@@ -6866,6 +9238,14 @@ fn diff_summary_bar(
         }
         _ => {}
     }
+    if !data.keys.is_empty() {
+        if let Some(warning) = data.key_report.warning() {
+            bar = bar.child(div().text_xs().text_color(colors.destructive).child(warning));
+        }
+        if data.key_report.unavailable.is_empty() {
+            bar = bar.child(div().text_xs().text_color(colors.info).child(format!("主键：{}", data.keys.join(" + "))));
+        }
+    }
     if let Some(label) = data.agreement_label() {
         bar = bar
             .child(diff_pill(format!("✓ {label}"), palette.added_bg, palette.added_fg))
@@ -6901,6 +9281,10 @@ fn diff_summary_bar(
         if data.changed_cols > 0 {
             bar = bar.child(diff_pill(format!("~{} 变更列", data.changed_cols), palette.changed_bg, palette.changed_fg));
         }
+    }
+    if data.properties.has_changes() {
+        bar = bar.child(diff_pill(format!("属性差异：{} 个变量 · 数据集 {} 项",
+            data.properties.changed_variables, data.properties.changed_fields), palette.changed_bg, palette.changed_fg));
     }
     if hidden_cols > 0 {
         bar = bar
@@ -6972,7 +9356,7 @@ fn legend_bar(palette: DiffPalette, muted: Rgba) -> impl IntoElement {
                 .child(div().rounded(px(3.)).px(px(4.)).bg(palette.added_emphasis_bg).text_color(palette.added_fg).child("+ 右值"))
                 .child("）"),
         )
-        .child("按行内容和变量名对齐 · [不存在] ≠ SAS 缺失值 · 支持拖拽 / Shift / Ctrl 多选单元格，Ctrl+C 复制")
+        .child("按变量名对齐列，按主键或行内容对齐记录 · [不存在] ≠ SAS 缺失值 · 拖拽 / Shift / Ctrl 多选，Ctrl+C 复制")
 }
 
 fn legend_swatch(symbol: &'static str, label: &'static str, bg: Rgba, border: Rgba, fg: Rgba) -> impl IntoElement {
@@ -7001,6 +9385,7 @@ fn folder_card(
     is_left: bool,
     has_selection: bool,
     choosing_folder: bool,
+    compact: bool,
     card_bg: Rgba,
     border: Rgba,
     palette: DiffPalette,
@@ -7023,14 +9408,16 @@ fn folder_card(
         .child(div().w(px(3.)).flex_shrink_0().bg(accent_bar))
         .child(
             div().flex_1().min_w_0().flex().flex_col().gap(px(8.)).p(px(12.))
+                .when(compact, |el| el.gap(px(2.)).p(px(4.)))
                 .child(div().flex().items_center().justify_between().gap(px(8.))
                     .child(div().flex().items_center().gap(px(6.))
                         .child(diff_pill(badge, badge_bg, badge_fg))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(title)))
                     .child(div().flex().items_center().gap(px(6.))
-                        .when(has_selection, |row| {
+                        .when(side.dir.is_some(), |row| {
                             row.child(Button::new(clear_id).variant(ButtonVariant::Ghost)
-                                .label("清空").on_click(clear))
+                                .size(ButtonSize::Xs).disabled(choosing_folder)
+                                .label(if has_selection { "清空" } else { "忘记目录" }).on_click(clear))
                         })
                         .child(Button::new(title).variant(ButtonVariant::Default).disabled(choosing_folder)
                             .label("选择文件夹…").on_click(browse))))
@@ -7047,6 +9434,7 @@ fn value_detail(
     is_left: bool,
     diff: CellDiff,
     hex_mode: bool,
+    compact: bool,
     palette: DiffPalette,
     colors: &gpuicn::UiColors,
     mono_font: SharedString,
@@ -7081,8 +9469,8 @@ fn value_detail(
         .id(id)
         .flex_1()
         .min_w_0()
-        .h(px(if hex_mode { 104. } else { 80. }))
-        .p(px(8.))
+        .h(px(if compact { 58. } else if hex_mode { 104. } else { 80. }))
+        .p(px(if compact { 4. } else { 8. }))
         .rounded(px(6.))
         .border_1()
         .border_color(border)
@@ -7289,14 +9677,16 @@ fn soft_dark_theme() -> UiTheme {
 
 fn main() {
     cleanup_old_binary();
+    let (prefs, settings) = SettingsStore::load(SettingsFile::local_path());
     run(
         AppConfig::new("SAS 数据集对比")
+            .appearance(prefs.appearance)
             .themes(UiTheme::neutral_light(), soft_dark_theme())
             .window_options(WindowOptions {
                 window_min_size: Some(size(px(660.), px(500.))),
                 ..title_bar_window_options()
             }),
-        App::new,
+        move |window, cx| App::new(window, cx, prefs, settings),
     );
 }
 
@@ -7311,7 +9701,7 @@ mod tests {
             (name.to_owned(), cells)
         }).unzip();
         let formats = vec![None; names.len()];
-        Dataset { names, formats, columns, rows }
+        Dataset { names, formats, columns, rows, ..Dataset::default() }
     }
 
     #[test]
@@ -7325,7 +9715,581 @@ mod tests {
     }
 
     fn test_grid(data: DiffData) -> GridCore {
-        GridCore::new(data)
+        GridCore::new(data, HashMap::new(), false)
+    }
+
+    fn numbers(values: &[f64]) -> Vec<Cell> {
+        values.iter().copied().map(Cell::Number).collect()
+    }
+
+    fn keyed(left: Dataset, right: Dataset, keys: &[&str]) -> DiffData {
+        DiffData::build_configured(left, right, 0., HashSet::new(), keys.iter().map(|k| k.to_ascii_uppercase()).collect())
+    }
+
+    #[test]
+    fn key_alignment_retains_source_rows_across_reordering_and_inserts() {
+        let left = dataset([("ID", numbers(&[1., 2., 3.])), ("VAL", numbers(&[10., 20., 30.]))]);
+        let right = dataset([("VAL", numbers(&[31., 40., 10.])), ("id", numbers(&[3., 4., 1.]))]);
+        let diff = keyed(left, right, &["id"]);
+        assert_eq!((diff.changed_rows, diff.left_only_rows, diff.right_only_rows), (1, 1, 1));
+        assert_eq!((diff.changed_cells, diff.diff_count), (1, 5));
+        assert_eq!(diff.aligned_rows[0], AlignedRow { left: Some(0), right: Some(2), diff: RowDiff::Same });
+        assert_eq!(diff.row_gutter_label(2), "3/1");
+        assert_eq!(diff.row_side_gutter_label(3, GridPane::SplitRight).as_deref(), Some("2"));
+        assert_eq!(diff.key_report.warning(), None);
+    }
+
+    #[test]
+    fn key_alignment_reports_duplicates_and_pairs_each_occurrence_once() {
+        let left = dataset([("K", numbers(&[1., 2., 1., 1., 3.])), ("N", numbers(&[1., 1., 2., 3., 1.]))]);
+        let right = dataset([("K", numbers(&[2., 1., 2., 1., 4., 4.])), ("N", numbers(&[1., 2., 2., 1., 1., 2.]))]);
+        let mut diff = keyed(left, right, &["K"]);
+        assert_eq!(diff.key_report.duplicate_groups, [1, 3]);
+        assert_eq!(diff.key_report.first_repeat, [Some(3), Some(3)]);
+        assert_eq!(diff.aligned_rows.iter().map(|r| r.right).collect::<Vec<_>>(),
+            [Some(1), Some(0), Some(3), None, None, Some(2), Some(4), Some(5)]);
+        assert_eq!((diff.changed_rows, diff.left_only_rows, diff.right_only_rows), (2, 2, 3));
+        diff.configure(HashSet::new(), vec!["K".into(), "N".into()]);
+        assert_eq!(diff.key_report.warning(), None);
+        assert_eq!(diff.changed_rows, 0);
+        assert_eq!(diff.row_gutter_label(0), "1/4");
+        assert_eq!(diff.row_gutter_label(2), "3/2");
+    }
+
+    #[test]
+    fn key_alignment_uses_exact_typed_components_and_distinct_missing_tags() {
+        let text = |s: &str| Cell::Text(s.into());
+        let mut left = dataset([
+            ("A", vec![text("a|b"), text("a"), text("1"), Cell::Missing(Some('A')), Cell::Missing(None),
+                Cell::Number(-0.), Cell::Number(1.01), text(""), Cell::Bytes(b"1".to_vec().into())]),
+            ("B", vec![text("c"), text("b|c"), text(""), text("z"), text("z"), text("z"), text("z"), text("."), text("z")]),
+        ]);
+        let mut right = dataset([
+            ("b", vec![text("b|c"), text("c"), text(""), text("z"), text("z"), text("z"), text("z"), text("."), text("z")]),
+            ("a", vec![text("a"), text("a|b"), Cell::Number(1.), Cell::Missing(None), Cell::Missing(Some('A')),
+                Cell::Number(0.), Cell::Number(1.02), text(""), text("1")]),
+        ]);
+        left.formats[0] = SasFormat::from_parts(None, 5, 1);
+        right.formats[1] = left.formats[0].clone();
+        let mut diff = keyed(left, right, &["A", "B"]);
+        diff.set_tolerance(1.);
+        assert_eq!(diff.key_report.duplicate_groups, [0, 0]);
+        assert_eq!(diff.key_report.missing_rows, [4, 4]);
+        assert_eq!(diff.aligned_rows.iter().map(|r| r.right).collect::<Vec<_>>(),
+            [Some(1), Some(0), None, Some(4), Some(3), Some(5), None, Some(7), None, Some(2), Some(6), Some(8)]);
+    }
+
+    #[test]
+    fn key_alignment_latest_request_wins_during_repeated_edits_and_refresh() {
+        let mut state = CompareState::default();
+        let installed = Vec::new();
+        let first = state.begin(Some(vec!["ID".into()]), &installed);
+        assert_eq!(state.keys(&installed), ["ID"]);
+        let clear = state.begin(Some(Vec::new()), &installed);
+        assert!(!state.reading_files);
+        assert!(!state.finish(first));
+        assert!(state.running() && state.keys(&installed).is_empty());
+        assert!(state.finish(clear));
+        assert!(!state.running());
+
+        let old = state.begin(Some(vec!["ID".into()]), &installed);
+        let edit = state.begin(Some(vec!["GROUP".into()]), &installed);
+        let refresh = state.begin(None, &installed);
+        assert!(state.reading_files);
+        assert_eq!(state.keys(&installed), ["GROUP"]);
+        let latest = state.begin(Some(vec!["ID".into(), "GROUP".into()]), &installed);
+        assert!(state.reading_files);
+        assert!(!state.finish(refresh));
+        assert!(!state.finish(old));
+        assert_eq!(state.keys(&installed), ["ID", "GROUP"]);
+        assert!(state.finish(latest));
+        assert!(!state.finish(edit));
+        assert!(!state.running());
+    }
+
+    #[test]
+    fn key_alignment_survives_hidden_keys_filters_and_refresh_edits() {
+        let make = || dataset([("ID", numbers(&[1., 2.])), ("N", numbers(&[10., 20.]))]);
+        let other = || dataset([("ID", numbers(&[2., 1.])), ("N", numbers(&[20., 10.01]))]);
+        let mut grid = test_grid(DiffData::build(make(), other()));
+        let original = grid.view_options();
+        let prepared = test_grid(keyed(make(), other(), &["ID"]));
+        grid.toggle_only_diffs();
+        grid.set_column_hidden("ID", true);
+        grid.selection.select_single(0, 0);
+        grid.install_refresh(prepared, &original);
+        assert_eq!(grid.data.keys, ["ID"]);
+        assert!(grid.focus_position().is_none());
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), [0]);
+        assert_eq!(grid.differences.len, 1);
+        assert_eq!(grid.search_snapshot().search("10.01", || false).unwrap().lookup(0).1, (false, true));
+        grid.navigate(Navigation::Difference, false, GridPane::SplitRight);
+        assert_eq!(grid.copy_selected_text(CopyMode::RightOnly, false), Some(("10.01".into(), 1)));
+        grid.set_tolerance(0.1);
+        assert!(grid.visible_rows.is_empty());
+        assert_eq!(grid.data.aligned_rows[0].right, Some(1));
+        grid.apply_filter(FilterKey::Column("N".into()), HashSet::new(), 2, false);
+        grid.set_tolerance(0.);
+        assert!(grid.visible_rows.is_empty());
+        grid.clear_all_filters();
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), [0]);
+        grid.install_refresh(test_grid(DiffData::build(make(), other())), &original);
+        assert_eq!(grid.data.keys, ["ID"]);
+        assert_eq!(grid.data.changed_rows, 1);
+    }
+
+    #[test]
+    fn key_alignment_does_not_silently_shorten_or_lose_a_composite_key() {
+        let make = || dataset([("ID", numbers(&[1., 1.])), ("N", numbers(&[1., 2.]))]);
+        let mut grid = test_grid(keyed(make(), make(), &["ID", "N"]));
+        grid.replace_data(DiffData::build(make(), dataset([("ID", numbers(&[1., 1.]))])));
+        assert_eq!(grid.data.key_report.unavailable, ["N"]);
+        assert!(grid.data.key_report.warning().unwrap().contains("自动对齐"));
+        assert_eq!(grid.data.key_report.duplicate_groups, [0, 0]);
+        grid.replace_data(DiffData::build(make(), make()));
+        assert_eq!(grid.data.keys, ["ID", "N"]);
+        assert_eq!(grid.data.key_report.warning(), None);
+        let empty = dataset([("ID", Vec::new()), ("N", Vec::new())]);
+        grid.replace_data(DiffData::build(empty, make()));
+        assert_eq!(grid.data.right_only_rows, 2);
+        let original = grid.view_options();
+        grid.install_refresh(test_grid(DiffData::build(make(), make())), &original);
+        assert!(grid.data.keys.is_empty());
+    }
+
+    fn with_metadata(mut data: Dataset) -> Dataset {
+        data.metadata = Some(DatasetMetadata {
+            table_name: Some("VS".into()), file_label: Some("生命体征".into()), encoding: Some("UTF-8".into()),
+            row_count: data.rows as u64, ..DatasetMetadata::default()
+        });
+        data.variables = data.names.iter().enumerate().map(|(index, name)| ColumnMeta {
+            index, name: name.clone(), logical_type: LogicalType::Float, physical_width: 8,
+            offset: (index * 8) as u32, label: None, format: None, format_width: 0, format_digits: 0,
+        }).collect();
+        data
+    }
+
+    #[test]
+    fn metadata_comparison_does_not_change_cell_counts_or_depend_on_visibility() {
+        let make = || with_metadata(dataset([("ID", numbers(&[1.])), ("X", numbers(&[2.]))]));
+        let left = make();
+        let mut right = make();
+        let header = right.metadata.as_mut().unwrap();
+        header.file_label = Some("测量".into());
+        header.encoding = Some("GBK".into());
+        header.compression = sas7bdat::CompressionKind::Row;
+        header.row_count = 2;
+        header.deleted_row_count = 1;
+        let x = &mut right.variables[1];
+        x.label = Some("收缩压".into());
+        x.logical_type = LogicalType::String;
+        x.physical_width = 25;
+        x.format = Some("$MYFMT".into());
+        x.format_width = 20;
+        let mut grid = test_grid(DiffData::build(left, right));
+        assert_eq!(grid.data.agreement_label(), Some("数据值一致"));
+        let report = grid.data.properties.clone();
+        assert_eq!((report.changed_fields, report.changed_variables), (5, 1));
+        assert_eq!(grid.data.diff_count, 0);
+        assert!(report.dataset.iter().find(|p| p.label == "实际读取行数").is_some_and(|p| !p.differs()));
+        let fields = &report.variables[1].fields;
+        assert!(fields.iter().any(|p| p.matches("$myfmt20.")));
+        assert!(fields.iter().any(|p| p.matches("收缩压")));
+        assert!(fields.iter().any(|p| p.label == "类型" && p.differs()));
+        grid.set_column_hidden("X", true);
+        grid.toggle_only_diffs();
+        assert!(grid.visible_rows.is_empty());
+        assert_eq!(grid.differences.len, 0);
+        assert!(Arc::ptr_eq(&grid.data.properties, &report));
+        grid.replace_data(DiffData::build(make(), make()));
+        assert!(!grid.data.properties.has_changes());
+    }
+
+    #[test]
+    fn metadata_preserves_raw_numeric_formats_and_distinguishes_sas_storage_types() {
+        let make = || with_metadata(dataset([("N", numbers(&[1.])), ("D", numbers(&[2.]))]));
+        let mut left = make();
+        let mut right = make();
+        left.variables[0].format_width = 8;
+        left.variables[0].format_digits = 2;
+        right.variables[0].format_width = 8;
+        right.variables[0].format_digits = 3;
+        right.variables[1].logical_type = LogicalType::Date;
+        right.variables[1].format = Some("DATE".into());
+        let diff = DiffData::build(left, right);
+        let report = &diff.properties;
+        assert_eq!(report.changed_variables, 2);
+        let fmt = report.variables[0].fields.iter().find(|f| f.label == "格式").unwrap();
+        assert_eq!(fmt.values, [Some("8.2".into()), Some("8.3".into())]);
+        assert!(report.variables[1].fields.iter().any(|p| p.label == "类型" && !p.differs()));
+        assert!(report.variables[1].fields.iter().any(|p| p.matches("date.")));
+        let mut right = make();
+        right.columns[0][0] = Cell::Number(9.);
+        let diff = DiffData::build(make(), right);
+        assert_eq!(diff.diff_count, 1);
+        assert!(!diff.properties.has_changes());
+    }
+
+    #[test]
+    fn metadata_tracks_reordered_and_one_sided_variables_in_empty_files() {
+        let left = with_metadata(dataset([("ID", vec![]), ("V", vec![]), ("X", vec![])]));
+        let right = with_metadata(dataset([("V", vec![]), ("id", vec![]), ("Y", vec![])]));
+        let diff = DiffData::build(left, right);
+        let report = &diff.properties;
+        assert_eq!(report.variables.len(), 4);
+        assert_eq!(report.changed_variables, 4);
+        let id = &report.variables[0];
+        assert_eq!(id.present, [true, true]);
+        assert!(id.fields.iter().any(|p| p.label == "位置" && p.differs()));
+        assert!(id.fields.iter().any(|p| p.label == "变量名" && p.differs()));
+        assert_eq!(report.variables[2].present, [true, false]);
+        assert_eq!(report.variables[3].present, [false, true]);
+        assert_eq!(diff.diff_count, 0);
+        let single = DiffData::build(Dataset::default(), with_metadata(dataset([("ID", vec![])])));
+        assert!(!single.properties.has_changes());
+        assert_eq!(single.properties.present, [false, true]);
+        assert_eq!(single.properties.variables[0].present, [false, true]);
+        assert!(single.properties.dataset.iter().any(|p| p.matches("生命体征")));
+    }
+
+    #[test]
+    fn metadata_times_distinguish_subsecond_changes_and_missing_timestamps() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert_eq!(metadata_time(epoch), "1970-01-01T00:00:00Z");
+        assert_eq!(metadata_time(epoch - Duration::from_millis(125)), "1969-12-31T23:59:59.875000000Z");
+        let mut left = with_metadata(Dataset::default());
+        let mut right = with_metadata(Dataset::default());
+        left.metadata.as_mut().unwrap().modified_at = Some(epoch);
+        right.metadata.as_mut().unwrap().modified_at = Some(epoch + Duration::from_micros(1));
+        right.metadata.as_mut().unwrap().created_at = Some(epoch);
+        let diff = DiffData::build(left, right);
+        assert_eq!(diff.properties.changed_fields, 2);
+        assert_eq!(diff.properties.changed_variables, 0);
+    }
+
+    #[test]
+    fn sparse_hits_rank_and_wrap_across_empty_blocks() {
+        let mut hits = CellHits::default();
+        hits.push(1, (false, false));
+        assert_eq!(hits.neighbor(None, false), None);
+        assert_eq!(hits.ordinal(None), 0);
+        let expected = [
+            (2, (true, false)), (63, (true, true)), (64, (false, true)),
+            (127, (true, false)), (258, (false, true)),
+        ];
+        for (pos, sides) in expected {
+            hits.push(pos, sides);
+        }
+        assert_eq!(hits.len, expected.len());
+        assert_eq!(hits.neighbor(None, false), expected.first().copied());
+        assert_eq!(hits.neighbor(None, true), expected.last().copied());
+        for pos in 0..=260 {
+            let current = expected.iter().position(|&(p, _)| p == pos);
+            let next = expected.iter().find(|&&(p, _)| p > pos).or(expected.first());
+            let prev = expected.iter().rev().find(|&&(p, _)| p < pos).or(expected.last());
+            assert_eq!(hits.ordinal(Some(pos)), current.map_or(0, |i| i + 1));
+            assert_eq!(hits.neighbor(Some(pos), false), next.copied());
+            assert_eq!(hits.neighbor(Some(pos), true), prev.copied());
+        }
+    }
+
+    #[test]
+    fn large_identity_and_uniform_hits_do_not_materialize_rows_or_cells() {
+        let rows = ViewRows::All(1_000_000);
+        assert_eq!(rows.get(999_999), Some(999_999));
+        assert_eq!(rows.get(1_000_000), None);
+        assert_eq!(rows.iter().nth(800_000), Some(800_000));
+        let len = rows.len() * 1_000;
+        for sides in [(true, false), (false, true), (true, true)] {
+            let hits = CellHits::full(len, sides);
+            assert!(hits.blocks.is_empty());
+            assert_eq!(hits.ordinal(Some(len - 1)), len);
+            assert_eq!(hits.lookup(len + 1), (len, (false, false)));
+            assert_eq!(hits.neighbor(Some(0), true), Some((len - 1, sides)));
+            assert_eq!(hits.neighbor(Some(len - 1), false), Some((0, sides)));
+        }
+        let mut grid = test_grid(DiffData::build(
+            dataset([("N", numbers(&[1., 2., 3.]))]), dataset([("N", numbers(&[4., 5., 6.]))]),
+        ));
+        assert!(matches!(*grid.visible_rows, ViewRows::All(3)));
+        assert_eq!(grid.differences.uniform, Some((true, true)));
+        let snapshot = grid.search_snapshot();
+        grid.apply_filter(FilterKey::Column("N".into()), HashSet::new(), 3, false);
+        assert!(grid.visible_rows.is_empty());
+        assert_eq!(snapshot.search("6", || false).unwrap().neighbor(None, false), Some((2, (false, true))));
+    }
+
+    #[test]
+    fn selection_counts_overlap_and_reselected_holes_without_expanding_rows() {
+        let mut sel = CellSelection::default();
+        sel.committed_rects.push(CellRect::from_corners((0, 0), (999_999, 499)));
+        sel.committed_rects.push(CellRect::from_corners((500_000, 250), (999_999, 749)));
+        sel.excluded.extend([(0, 0), (500_000, 256), (0, 999)]);
+        sel.active_rect = Some(CellRect::from_corners((500_000, 256), (999_999, 999)));
+        assert_eq!(sel.selected_count(1_000_000, 1000), 749_999_999);
+        assert_eq!(sel.selected_columns(1_000_000, 1000).len(), 1000);
+        sel.committed_rects = vec![CellRect::from_corners((0, 0), (3, 3)),
+            CellRect::from_corners((1, 1), (5, 4)), CellRect::single(6, 6)];
+        sel.excluded = HashSet::from([(0, 0), (1, 2), (4, 4), (6, 6), (0, 5)]);
+        for active in [None, Some(CellRect::from_corners((1, 2), (2, 5)))] {
+            sel.active_rect = active;
+            for rows in 0..9 {
+                for cols in 0..9 {
+                    let count = (0..rows).map(|r| (0..cols).filter(|&c| sel.is_selected(r, c)).count()).sum::<usize>();
+                    let selected: Vec<_> = (0..cols).filter(|&c| (0..rows).any(|r| sel.is_selected(r, c))).collect();
+                    assert_eq!(sel.selected_count(rows, cols), count);
+                    assert_eq!(sel.selected_indices(rows, cols).1, selected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_ids_preserve_duplicates_and_never_pair_unmatched_right_rows() {
+        let left = dataset([("A", numbers(&[0., 1., 1., 2.])), ("B", numbers(&[9., 4., 4., 3.]))]);
+        let right = dataset([("B", numbers(&[4., 9., 3., 3.])), ("A", numbers(&[1., -0., 4., 8.]))]);
+        let (l, r) = assign_canonical_row_ids(&left, &right, &[(0, 1), (1, 0)], 0..4, 0..4);
+        assert_eq!(l[1], l[2]);
+        assert_eq!(r, [l[1], l[0], u32::MAX, u32::MAX]);
+        assert!(!l.contains(&u32::MAX));
+    }
+
+    #[test]
+    fn single_dataset_hits_stop_at_the_last_cell() {
+        for len in [0, 1, 63, 64, 65, 128, 129] {
+            for left in [false, true] {
+                let data = dataset([("X", (0..len).map(|_| Cell::Missing(None)).collect())]);
+                let empty = Dataset::default();
+                let mut grid = test_grid(if left {
+                    DiffData::build(data, empty)
+                } else {
+                    DiffData::build(empty, data)
+                });
+                let rows = grid.visible_rows.clone();
+                grid.toggle_only_diffs();
+                assert!(Arc::ptr_eq(&rows, &grid.visible_rows));
+                assert_eq!(grid.differences.len, len);
+                assert_eq!(grid.differences.lookup(len), (len, (false, false)));
+                for pos in 0..len {
+                    assert_eq!(grid.differences.lookup(pos), (pos, (left, !left)));
+                }
+                let pane = grid.navigate(Navigation::Difference, true, GridPane::SplitLeft);
+                assert_eq!(pane, (len > 0).then_some(if left { GridPane::SplitLeft } else { GridPane::SplitRight }));
+                assert_eq!(grid.focus_position(), len.checked_sub(1));
+                assert_eq!(grid.search_snapshot().search(".", || false).unwrap().len, len);
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_maps_visible_cells_to_source_and_copies_the_matching_side() {
+        use GridPane::{SplitLeft, SplitRight, Unified};
+        let make = |text: [&str; 4]| dataset([
+            ("ID", numbers(&[1., 2., 3., 4.])),
+            ("HIDDEN", (0..4).map(|_| Cell::Text("abc".into())).collect()),
+            ("NOTE", text.into_iter().map(|s| Cell::Text(s.into())).collect()),
+        ]);
+        let mut grid = test_grid(DiffData::build(
+            make(["ABC", "old", "abc", "AbC"]),
+            make(["ABC", "复核aBc", "abc", "new"]),
+        ));
+        grid.set_column_hidden("HIDDEN", true);
+        grid.apply_filter(FilterKey::Column("ID".into()), HashSet::from(["2".into(), "4".into()]), 4, false);
+        assert_eq!(grid.differences.len, 2);
+        assert_eq!(grid.navigate(Navigation::Difference, false, Unified), Some(Unified));
+        assert_eq!(grid.selection.focus, Some((0, 1)));
+        assert_eq!(grid.source_row(0).zip(grid.source_col(1)), Some((1, 2)));
+        assert_eq!(grid.navigate(Navigation::Difference, true, SplitRight), Some(SplitRight));
+        assert_eq!(grid.selection.focus, Some((1, 1)));
+        assert_eq!(grid.differences.ordinal(grid.focus_position()), 2);
+
+        let snapshot = grid.search_snapshot();
+        assert_eq!(snapshot.search("复核", || false).unwrap().len, 1);
+        grid.matches = snapshot.search(" AbC ", || false).unwrap();
+        assert_eq!(grid.matches.len, 2);
+        let pane = grid.navigate(Navigation::Search, false, SplitLeft).unwrap();
+        assert_eq!(pane, SplitRight);
+        assert_eq!(grid.split_pane_for_focus(), SplitRight);
+        assert_eq!(grid.copy_selected_text(pane.default_copy_mode(), false), Some(("复核aBc".into(), 1)));
+        assert_eq!(grid.navigate(Navigation::Search, true, pane), Some(SplitLeft));
+        assert_eq!(grid.selection.focus, Some((1, 1)));
+
+        grid.selection.click_cell(0, 0, true, false);
+        grid.selection.click_cell(0, 1, false, true);
+        assert_eq!(grid.focus_position(), None);
+        assert_eq!(grid.navigate(Navigation::Search, false, Unified), Some(Unified));
+        assert_eq!(grid.selection.focus, Some((0, 1)));
+        assert_eq!(grid.selection.selected_count(2, 2), 1);
+        grid.set_column_hidden("NOTE", true);
+        assert_eq!(grid.matches.len, 0);
+        assert_eq!(grid.search_snapshot().search("abc", || false).unwrap().len, 0);
+        assert_eq!(grid.navigate(Navigation::Difference, false, Unified), None);
+    }
+
+    #[test]
+    fn difference_index_matches_visible_cells_even_at_absent_row_column_intersections() {
+        for right_ids in [&[1., 3.][..], &[]] {
+            for reverse in [false, true] {
+                for mask in 0..8 {
+                    let a = dataset([("ID", numbers(&[1., 2., 3.])), ("L", numbers(&[4., 5., 6.]))]);
+                    let b = dataset([("ID", numbers(right_ids)), ("R", numbers(right_ids))]);
+                    let (left, right) = if reverse { (b, a) } else { (a, b) };
+                    let hidden = ["ID", "L", "R"].into_iter().enumerate()
+                        .filter(|(i, _)| mask & (1 << i) != 0)
+                        .map(|(_, name)| name.to_owned()).collect();
+                    let mut grid = test_grid(DiffData::build_visible(left, right, 0., hidden));
+                    let mut expected_rows = Vec::new();
+                    let mut count = 0;
+                    for row in 0..grid.data.rows() {
+                        let before = count;
+                        for (vc, &col) in grid.visible_cols.iter().enumerate() {
+                            let diff = grid.data.cell_diff(row, col);
+                            let (l, r) = grid.data.cells(row, col);
+                            let sides = if diff == CellDiff::Same { (false, false) } else { (l.is_some(), r.is_some()) };
+                            assert_eq!(grid.differences.lookup(row * grid.visible_cols.len() + vc), (count, sides));
+                            count += usize::from(diff != CellDiff::Same);
+                        }
+                        if count > before { expected_rows.push(row); }
+                    }
+                    assert_eq!(grid.data.diff_count, count);
+                    assert_eq!(grid.differences.len, count);
+                    grid.toggle_only_diffs();
+                    assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), expected_rows);
+                    assert_eq!(grid.differences.len, count);
+                    grid.toggle_only_diffs();
+                    assert_eq!(grid.visible_rows.len(), grid.data.rows());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_differences_tracks_filters_tolerance_and_hidden_columns() {
+        let make = |values: &[f64]| dataset([("ID", numbers(&[1., 2., 3.])), ("N", numbers(values))]);
+        let mut grid = test_grid(DiffData::build(make(&[10., 20., 30.]), make(&[10., 20.001, 31.])));
+        grid.apply_filter(FilterKey::Column("ID".into()), HashSet::from(["1".into(), "2".into()]), 3, false);
+        grid.toggle_only_diffs();
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), [1]);
+        assert_eq!(grid.differences.neighbor(None, false), Some((1, (true, true))));
+        assert_eq!(grid.search_snapshot().search("31", || false).unwrap().len, 0);
+        grid.set_tolerance(0.01);
+        assert!(grid.visible_rows.is_empty());
+        assert_eq!(grid.differences.len, 0);
+        grid.clear_all_filters();
+        assert!(grid.only_diffs);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), [2]);
+        grid.set_column_hidden("N", true);
+        assert!(grid.visible_rows.is_empty());
+        grid.show_all_columns();
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), [2]);
+        grid.toggle_only_diffs();
+        assert_eq!(grid.differences.neighbor(None, false), Some((5, (true, true))));
+    }
+
+    #[test]
+    fn search_uses_both_formatted_values_even_when_numbers_compare_equal() {
+        let make = |n, date_fmt| {
+            let mut data = dataset([
+                ("DATE", numbers(&[23756.])), ("ONE_FMT", numbers(&[23756.])),
+                ("ROUNDED", numbers(&[n])), ("RAW", numbers(&[n])),
+            ]);
+            data.formats[0] = date_fmt;
+            data.formats[2] = SasFormat::from_parts(None, 5, 1);
+            data
+        };
+        let ymd = SasFormat::from_parts(Some("YYMMDD"), 10, 0);
+        let left = make(1.01, ymd.clone());
+        let mut right = make(1.02, SasFormat::from_parts(Some("DATE"), 9, 0));
+        right.formats[1] = ymd;
+        let mut grid = test_grid(DiffData::build(left, right));
+        let snapshot = grid.search_snapshot();
+        let dates = snapshot.search("2025-01-15", || false).unwrap();
+        assert_eq!(dates.len, 2);
+        assert_eq!(dates.lookup(0).1, (true, false));
+        assert_eq!(dates.lookup(1).1, (true, true));
+        assert_eq!(snapshot.search("15JAN", || false).unwrap().lookup(0).1, (false, true));
+        assert_eq!(snapshot.search("23756", || false).unwrap().len, 0);
+        assert_eq!(snapshot.search("(1.02)", || false).unwrap().lookup(2).1, (false, true));
+        grid.set_tolerance(0.1);
+        assert_eq!(grid.differences.len, 0);
+        let matches = grid.search_snapshot().search("1.02", || false).unwrap();
+        assert_eq!(matches.len, 1);
+        assert_eq!(matches.lookup(3).1, (false, true));
+        assert_eq!(snapshot.search("1.02", || false).unwrap().len, 2);
+    }
+
+    #[test]
+    fn search_cancels_without_publishing_partial_hits() {
+        let data = dataset([("V", (0..2049).map(|_| Cell::Text("ABC".into())).collect())]);
+        let mut grid = test_grid(DiffData::build(data, Dataset::default()));
+        let snapshot = grid.search_snapshot();
+        assert_eq!(snapshot.search("  ", || panic!("empty query scanned")).unwrap().len, 0);
+        let checks = std::cell::Cell::new(0);
+        assert!(snapshot.search("abc", || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        }).is_none());
+        grid.matches = snapshot.search("abc", || false).unwrap();
+        assert_eq!(grid.matches.len, 2049);
+        grid.set_column_hidden("V", true);
+        assert_eq!(grid.matches.len, 0);
+        assert_eq!(grid.search_snapshot().search("abc", || false).unwrap().len, 0);
+    }
+
+    #[test]
+    fn refresh_keeps_intervening_view_edits_and_prunes_removed_columns() {
+        let make = |v| dataset([
+            ("ID", numbers(&[1., 2.])), ("TAG", numbers(&[0., 0.])), ("N", numbers(&[1., v])),
+        ]);
+        let mut grid = test_grid(DiffData::build(make(2.), make(3.)));
+        let original = grid.view_options();
+        let prepared = test_grid(DiffData::build(make(3.), make(4.)));
+        grid.set_column_hidden("TAG", true);
+        grid.apply_filter(FilterKey::Column("ID".into()), HashSet::from(["2".into()]), 2, false);
+        grid.toggle_only_diffs();
+        grid.selection.select_single(0, 1);
+        grid.matches = grid.search_snapshot().search("3", || false).unwrap();
+        grid.install_refresh(prepared, &original);
+        assert!(grid.only_diffs && grid.data.is_upper_hidden("TAG"));
+        assert_eq!(grid.active_filter_count(), 1);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), [1]);
+        assert_eq!(grid.visible_cols, [0, 2]);
+        assert_eq!(grid.cell_text(1, 2).0, "3 → 4");
+        assert_eq!(grid.matches.len, 0);
+        assert_eq!(grid.focus_position(), None);
+
+        let options = grid.view_options();
+        let data = DiffData::build_visible(
+            dataset([("N", numbers(&[1., 2.]))]), dataset([("N", numbers(&[3., 2.]))]),
+            0., options.hidden.clone(),
+        );
+        let prepared = GridCore::new(data, options.filters.clone(), options.only_diffs);
+        grid.selection.select_single(0, 1);
+        grid.install_refresh(prepared, &options);
+        assert!(grid.only_diffs && grid.filters.is_empty() && grid.data.hidden_columns.is_empty());
+        assert_eq!(grid.focus_position(), None);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), [0]);
+        assert_eq!(grid.differences.len, 1);
+    }
+
+    #[test]
+    fn trimmed_alignment_keeps_absolute_indices_across_multiple_hunks() {
+        let make = |v: &[f64]| dataset([("N", numbers(v))]);
+        let left = [0., 0., 1., 2., 3., 4., 5., 6., 6.];
+        assert_eq!(DiffData::build(make(&left), make(&left)).diff_count, 0);
+        for tolerance in [0., 0.01] {
+            let delta = tolerance / 2.;
+            let right = [delta, 0., 2., 3., 40., 5., 7., 6., 6. + delta];
+            let data = DiffData::build_with_tolerance(make(&left), make(&right), tolerance);
+            assert_eq!(data.diff_count, 3);
+            assert_eq!(data.changed_cells, 1);
+            assert_eq!(data.aligned_rows[2], AlignedRow { left: Some(2), right: None, diff: RowDiff::LeftOnly });
+            assert_eq!(data.aligned_rows[3], AlignedRow { left: Some(3), right: Some(2), diff: RowDiff::Same });
+            assert_eq!(data.aligned_rows[5], AlignedRow { left: Some(5), right: Some(4), diff: RowDiff::Changed });
+            assert_eq!(data.aligned_rows[7], AlignedRow { left: None, right: Some(6), diff: RowDiff::RightOnly });
+            assert!(data.aligned_rows.iter().filter_map(|r| r.left).eq(0..left.len()));
+            assert!(data.aligned_rows.iter().filter_map(|r| r.right).eq(0..right.len()));
+        }
     }
 
     #[test]
@@ -7465,6 +10429,361 @@ mod tests {
         assert_eq!(zero_row_cols.rows(), 0);
         assert_eq!(zero_row_cols.diff_count, 0);
         assert_eq!(zero_row_cols.left_only_cols, 1);
+    }
+
+    #[test]
+    fn batch_pairs_exact_names_in_order_without_guessing_ambiguous_matches() {
+        let pairs = pair_sas_files([
+            vec!["a/VS.SAS7BDAT".into(), "a/B.sas7bdat".into(), "a/b.sas7bdat".into(), "a/C.sas7bdat".into()],
+            vec!["b/vs.sas7bdat".into(), "b/b.sas7bdat".into(), "b/A.sas7bdat".into()],
+        ]);
+        assert_eq!(pairs.len(), 6);
+        assert_eq!(pairs[5].paths, [Some("a/VS.SAS7BDAT".into()), Some("b/vs.sas7bdat".into())]);
+        assert!(!pairs[5].ambiguous);
+        assert!(pairs[1..4].iter().all(|p| p.ambiguous && p.paths.iter().flatten().count() == 1));
+        let results: Vec<_> = pairs.into_iter().take(5).map(|p| BatchResult::run(p, &BatchOptions::default())).collect();
+        assert_eq!(results[0].status(), "仅右文件");
+        assert_eq!(results[4].status(), "仅左文件");
+        assert!(results[1..4].iter().all(|r| r.note().contains("未自动配对")));
+        assert!(results.iter().all(BatchResult::has_issue));
+        assert!(pair_sas_files([vec![], vec![]]).is_empty());
+    }
+
+    #[test]
+    fn batch_scan_ignores_other_extensions_and_isolates_read_errors() {
+        let id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sas_diff_batch_{id}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("nested.sas7bdat")).unwrap();
+        for name in ["a.SAS7BDAT", "nested.sas7bdat/v.sas7bdat", "b.sas7bdat", "c.sas7bdat.bak"] {
+            std::fs::write(dir.join(name), b"not a dataset").unwrap();
+        }
+        let files = list_sas_files(&dir).unwrap();
+        let pairs = pair_sas_files([files, vec![dir.join("a.SAS7BDAT")]]);
+        let results: Vec<_> = pairs.into_iter().map(|p| BatchResult::run(p, &BatchOptions::default())).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].note().starts_with("左侧："));
+        assert_eq!(results[0].status(), "失败");
+        assert_eq!(results[1].status(), "仅左文件");
+        assert!(list_sas_files(&dir).is_err());
+    }
+
+    #[test]
+    fn batch_counts_full_data_separately_from_properties_and_key_warnings() {
+        let make = || with_metadata(dataset([("ID", numbers(&[1., 2.])), ("N", numbers(&[10., 20.]))]));
+        let mut right = make();
+        right.variables[1].label = Some("收缩压".into());
+        right.metadata.as_mut().unwrap().file_label = None;
+        let stats = ComparisonStats::from_data(&DiffData::build(make(), right));
+        assert_eq!((stats.status, stats.fields, stats.variables, stats.diff_count), ("仅属性差异", 1, 1, 0));
+        assert_eq!(stats.properties.len(), 2);
+        assert_eq!(&stats.properties[1][2..], ["[未设置]", "收缩压"]);
+        let right = with_metadata(dataset([("ID", numbers(&[2., 3.])), ("N", numbers(&[21., 30.]))]));
+        let stats = ComparisonStats::from_data(&keyed(make(), right, &["ID"]));
+        assert_eq!((stats.status, stats.rows, stats.cols), ("数据差异", [2, 2], [2, 2]));
+        assert_eq!((stats.changed_rows, stats.extra_rows, stats.changed_cells, stats.diff_count), (1, [1, 1], 1, 5));
+        assert!(stats.properties.is_empty());
+        let issue = ComparisonStats::from_data(&keyed(make(), make(), &["MISSING"]));
+        assert!(issue.has_issue() && issue.warning.contains("MISSING"));
+        assert!(!ComparisonStats::from_data(&DiffData::build(make(), make())).has_issue());
+        assert_eq!(ComparisonStats::from_data(&DiffData::build(dataset([]), dataset([]))).status, "无可比列");
+    }
+
+    fn report_dir(name: &str) -> PathBuf {
+        let id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sas_diff_{name}_{}_{id}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn settings_round_trip_only_application_preferences_and_keep_exact_tolerance() {
+        let root = std::env::current_dir().unwrap();
+        let mut prefs = Preferences {
+            appearance: Appearance::Dark,
+            view_mode: DiffViewMode::Split,
+            numeric_tolerance: 0.0,
+            detail_hex_mode: true,
+            directories: [Some(root.join("左侧 目录")), Some(root.join("right"))],
+            window_size: Some([660, 500]),
+        };
+        for tolerance in [0., 1e-6, 0.1_f64.next_up(), f64::from_bits(1), f64::MAX] {
+            prefs.numeric_tolerance = tolerance;
+            let json = prefs.json();
+            assert_eq!(json.as_object().unwrap().len(), 7);
+            assert_eq!(json["schema"], 1);
+            assert_eq!(Preferences::from_json(&json), prefs);
+            assert_eq!(Preferences::from_json(&json).numeric_tolerance.to_bits(), tolerance.to_bits());
+        }
+        let prefs = Preferences::from_json(&serde_json::json!({
+            "appearance": "light", "numeric_tolerance": 0.125,
+            "keys": ["ID"], "filters": ["A"], "file": "test.sas7bdat", "search": "test"
+        }));
+        assert_eq!(prefs, Preferences { appearance: Appearance::Light, numeric_tolerance: 0.125, ..Default::default() });
+        assert!(!prefs.json().to_string().contains("test"));
+    }
+
+    #[test]
+    fn settings_validate_each_field_without_discarding_other_values() {
+        let root = std::env::current_dir().unwrap();
+        let mut json = serde_json::json!({
+            "appearance": "unknown", "view_mode": true, "detail_hex_mode": "true",
+            "numeric_tolerance": "1e-7", "directories": ["../invalid", root], "window_size": [659, 500]
+        });
+        assert_eq!(Preferences::from_json(&json), Preferences {
+            numeric_tolerance: 1e-7, directories: [None, Some(root.clone())], ..Default::default()
+        });
+        for invalid in serde_json::json!(["NaN", "inf", "-0.1", "1e", -1, {}, true, null]).as_array().unwrap() {
+            json["numeric_tolerance"] = invalid.clone();
+            assert_eq!(Preferences::from_json(&json).numeric_tolerance, 0.0);
+        }
+        for invalid in serde_json::json!([[660,499], [16385,500], [660], [800,600,1], [9999999999_u64,500], null]).as_array().unwrap() {
+            json["window_size"] = invalid.clone();
+            assert_eq!(Preferences::from_json(&json).window_size, None);
+        }
+        assert!(Preferences::folder(&format!("{}\0", root.display())).is_none());
+        #[cfg(windows)]
+        for invalid in [r"\\server\share", r"\\?\UNC\server\share", r"\\.\pipe\test", "C:relative"] {
+            assert!(Preferences::folder(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn settings_flush_creates_and_replaces_once_per_revision() {
+        let dir = report_dir("preferences");
+        let path = dir.join("nested").join("settings.json");
+        let (mut prefs, mut store) = SettingsStore::load(Some(path.clone()));
+        assert_eq!(prefs, Preferences::default());
+        assert!(store.notice.is_none());
+        store.flush(&prefs);
+        assert!(!path.exists());
+        prefs.appearance = Appearance::Light;
+        store.revision = 1;
+        store.flush(&prefs);
+        assert_eq!(SettingsStore::load(Some(path.clone())).0, prefs);
+        prefs.view_mode = DiffViewMode::Split;
+        store.revision = 3;
+        store.flush(&prefs);
+        let file = store.file.as_ref().unwrap();
+        file.save(2, &Preferences::default()).unwrap();
+        file.save(3, &Preferences::default()).unwrap();
+        assert_eq!(SettingsStore::load(Some(path.clone())).0, prefs);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_recover_from_corruption_but_preserve_unreadable_and_future_files() {
+        let dir = report_dir("settings_recovery");
+        let path = dir.join("settings.json");
+        for invalid in [b"{".as_slice(), b"[]", &[0xff]] {
+            std::fs::write(&path, invalid).unwrap();
+            let (prefs, mut store) = SettingsStore::load(Some(path.clone()));
+            assert_eq!(prefs, Preferences::default());
+            assert!(store.notice.is_some());
+            store.flush(&prefs);
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+            store.revision = 1;
+            store.flush(&prefs);
+            assert!(SettingsStore::load(Some(path.clone())).1.notice.is_none());
+        }
+        for bytes in [br#"{"schema":2,"view_mode":"split"}"#.to_vec(), vec![b' '; SettingsFile::LIMIT as usize + 10]] {
+            std::fs::write(&path, &bytes).unwrap();
+            let (prefs, mut store) = SettingsStore::load(Some(path.clone()));
+            assert_eq!(prefs, Preferences::default());
+            assert!(store.file.is_none() && store.notice.is_some());
+            store.revision = 1;
+            store.flush(&prefs);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        for unavailable in [None, Some(dir.clone())] {
+            let (_, store) = SettingsStore::load(unavailable);
+            assert!(store.file.is_none() && store.notice.is_some());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_failed_replace_cleans_up_and_allows_retry() {
+        let dir = report_dir("settings_retry");
+        let path = dir.join("settings.json");
+        let (prefs, store) = SettingsStore::load(Some(path.clone()));
+        let file = store.file.unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(file.save(1, &prefs).is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        file.save(1, &prefs).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let huge = dir.join("x".repeat(SettingsFile::LIMIT as usize));
+        let invalid = Preferences { directories: [Some(huge), None], ..Default::default() };
+        assert!(file.save(2, &invalid).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn report_xml(path: &Path) -> [String; 3] {
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut read = |name: &str| {
+            let mut text = String::new();
+            zip.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+            text
+        };
+        assert!(read("[Content_Types].xml").contains("/xl/workbook.xml"));
+        assert!(read("_rels/.rels").contains("xl/workbook.xml"));
+        let book = read("xl/workbook.xml");
+        assert!(book.find("汇总").unwrap() < book.find("单元格差异").unwrap());
+        assert!(book.contains("属性差异"));
+        assert!(read("xl/_rels/workbook.xml.rels").contains("worksheets/sheet3.xml"));
+        [2, 1, 3].map(|i| read(&format!("xl/worksheets/sheet{i}.xml")))
+    }
+
+    #[test]
+    fn xlsx_view_freezes_filters_keys_hidden_columns_and_actual_source_rows() {
+        let dir = report_dir("scope");
+        let make = |ids: &[f64], values: &[f64], h| {
+            let mut d = with_metadata(dataset([("ID", numbers(ids)), ("X", numbers(values)), ("H", numbers(&[h; 3]))]));
+            d.formats[1] = SasFormat::from_parts(None, 5, 1);
+            d
+        };
+        let left = make(&[1., 2., 3.], &[10., 1.01, 30.], 1.);
+        let mut right = make(&[2., 3., 1.], &[1.02, 31., 10.], 2.);
+        right.variables[2].label = Some("隐藏列 <新>".into());
+        right.metadata.as_mut().unwrap().file_label = None;
+        let mut grid = test_grid(keyed(left, right, &["ID"]));
+        grid.set_column_hidden("H", true);
+        grid.apply_filter(FilterKey::Column("ID".into()), HashSet::from(["2".into()]), 3, false);
+        grid.toggle_only_diffs();
+        assert_eq!((grid.data.diff_count, grid.differences.len), (2, 1));
+        let report = ExcelReport::current(&grid, [Some("左&.sas7bdat".into()), Some("右.sas7bdat".into())]);
+        grid.set_tolerance(1.0);
+        assert_eq!(grid.differences.len, 0);
+        let path = report.save(&dir.join("筛选")).unwrap();
+        assert_eq!(path, dir.join("筛选.xlsx"));
+        let [summary, cells, properties] = report_xml(&path);
+        assert!(summary.contains("左&amp;.sas7bdat") && summary.contains("1 项筛选 · 隐藏 1 列 · 只看差异"));
+        for col in ["D", "E", "F", "H", "M", "N"] {
+            assert!(summary.contains(&format!(r#"r="{col}2"><v>1</v>"#)));
+        }
+        assert_eq!(cells.matches("<row ").count(), 2);
+        assert!(cells.contains(r#"r="C2"><v>2</v>"#) && cells.contains(r#"r="D2"><v>1</v>"#));
+        assert!(cells.contains(">1.01</t>") && cells.contains(">1.02</t>"));
+        assert!(!cells.contains(">H</t>") && !cells.contains(">31</t>"));
+        assert_eq!(properties.matches("<row ").count(), 3);
+        assert!(properties.contains("隐藏列 &lt;新&gt;") && properties.contains("[未设置]"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xlsx_single_side_uses_text_for_formulas_missing_values_bytes_and_leading_zeros() {
+        let dir = report_dir("values");
+        let values = vec![Cell::Text("=SUM(1,2)".into()), Cell::Text(" 001<&>\r\n\t\u{1}_x0041_ ".into()),
+            Cell::Text("00017".into()), Cell::Text("".into()), Cell::Missing(Some('A')),
+            Cell::Missing(None), Cell::Bytes(vec![0, 255].into()), Cell::Number(1.0000000000000002)];
+        let grid = test_grid(DiffData::build(Dataset::default(), dataset([("V", values)])));
+        let report = ExcelReport::current(&grid, [None, Some("R.sas7bdat".into())]);
+        let path = report.save(&dir.join("right.XLSX")).unwrap();
+        let [summary, cells, props] = report_xml(&path);
+        assert!(summary.contains("仅右文件") && summary.contains(r#"r="D2"><v>8</v>"#));
+        assert_eq!(cells.matches("<row ").count(), 9);
+        assert!(!cells.contains("<f>") && !cells.contains("r=\"C2\""));
+        for s in ["[不存在]", ">.A</t>", ">.</t>", ">00017</t>", "0x00FF", "1.0000000000000002",
+            ">=SUM(1,2)</t>", " 001&lt;&amp;&gt;&#13;\n\t_x0001__x005F_x0041_ ", "特殊缺失值", "仅右"] {
+            assert!(cells.contains(s), "missing {s}");
+        }
+        assert_eq!(props.matches("<row ").count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xlsx_empty_filters_and_hidden_columns_do_not_claim_agreement() {
+        let dir = report_dir("empty");
+        let mut grid = test_grid(DiffData::build(dataset([("V", numbers(&[1.]))]), dataset([("V", numbers(&[2.]))])));
+        grid.apply_filter(FilterKey::RowStatus, HashSet::new(), 1, false);
+        for status in ["无可见行", "无可见列"] {
+            let report = ExcelReport::current(&grid, [Some("L".into()), Some("R".into())]);
+            let path = report.save(&dir.join("empty.xlsx")).unwrap();
+            let [summary, cells, _] = report_xml(&path);
+            assert!(summary.contains(status) && summary.contains(r#"r="D2"><v>0</v>"#));
+            assert_eq!(cells.matches("<row ").count(), 1);
+            grid.clear_all_filters();
+            grid.set_column_hidden("V", true);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xlsx_batch_keeps_unpaired_files_errors_and_warnings_out_of_cell_counts() {
+        let dir = report_dir("batch_report");
+        let files = [dir.join("l.sas7bdat"), dir.join("r.sas7bdat")];
+        for path in &files { std::fs::write(path, b"sample").unwrap(); }
+        let mut batch = BatchState { total: 3, ..Default::default() };
+        let single = BatchPair { paths: [Some(files[0].clone()), None], ambiguous: false };
+        batch.results.push(Arc::new(BatchResult::run(single, &batch.options)));
+        let bad = BatchPair { paths: [None, Some(files[1].clone())], ambiguous: true };
+        batch.results.push(Arc::new(BatchResult::run(bad, &batch.options)));
+        assert!(ExcelReport::batch(&batch).is_none());
+        let make = || with_metadata(dataset([("N", numbers(&[1.]))]));
+        let mut right = make();
+        right.variables[0].label = Some("新标签".into());
+        let stats = ComparisonStats::from_data(&keyed(make(), right, &["MISSING"]));
+        let pair = BatchPair { paths: files.map(Some), ambiguous: false };
+        batch.results.push(Arc::new(BatchResult { stamps: pair.stamps(), pair, outcome: Ok(Some(stats)) }));
+        let path = ExcelReport::batch(&batch).unwrap().save(&dir.join("batch.xlsx")).unwrap();
+        let [summary, cells, properties] = report_xml(&path);
+        assert_eq!(summary.matches("<row ").count(), 4);
+        for s in ["仅左文件", "未找到同名文件", "失败", "未自动配对", "仅属性差异", "MISSING"] { assert!(summary.contains(s)); }
+        assert_eq!(cells.matches("<row ").count(), 1);
+        assert_eq!(properties.matches("<row ").count(), 2);
+        assert!(properties.contains("新标签"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xlsx_rejects_changed_batch_sources_without_replacing_the_destination() {
+        let dir = report_dir("stale");
+        let path = dir.join("a.sas7bdat");
+        let dest = dir.join("old.xlsx");
+        std::fs::write(&path, b"before").unwrap();
+        std::fs::write(&dest, b"keep").unwrap();
+        let pair = BatchPair { paths: [Some(path.clone()), Some(path.clone())], ambiguous: false };
+        let stats = ComparisonStats::from_data(&DiffData::build(dataset([("V", numbers(&[1.]))]), dataset([("V", numbers(&[2.]))])));
+        let item = BatchResult { stamps: pair.stamps(), pair, outcome: Ok(Some(stats)) };
+        let batch = BatchState { total: 1, results: vec![Arc::new(item)], ..Default::default() };
+        let report = ExcelReport::batch(&batch).unwrap();
+        std::fs::write(&path, b"after").unwrap();
+        assert!(report.save(&dest).unwrap_err().to_string().contains("重新批量比较"));
+        assert!(report.save(&dir.join("old")).unwrap_err().to_string().contains("已存在"));
+        assert!(report.save(&path).unwrap_err().to_string().contains(".xlsx"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xlsx_rejects_oversize_text_and_detects_concurrent_destination_changes() {
+        let dir = report_dir("limits");
+        let dest = dir.join("out.xlsx");
+        let make = |len| {
+            let data = dataset([("N", vec![Cell::Text("汉".repeat(len).into())])]);
+            ExcelReport::current(&test_grid(DiffData::build(data, Dataset::default())), [Some("L".into()), None])
+        };
+        make(32767).save(&dest).unwrap();
+        let before = std::fs::read(&dest).unwrap();
+        assert!(make(32768).save(&dest).unwrap_err().to_string().contains("32767"));
+        assert_eq!(std::fs::read(&dest).unwrap(), before);
+        let err = xlsx::save(&dest, |book| {
+            make(1).write(book)?;
+            std::fs::write(&dest, b"another writer")
+        }).unwrap_err();
+        assert!(err.to_string().contains("目标文件发生变化"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"another writer");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -7664,10 +10983,10 @@ mod tests {
         assert_eq!(grid.copy_selected_text(CopyMode::Display, false), None);
 
         grid.apply_filter(FilterKey::RowStatus, HashSet::from(["~ 变更行".into()]), 2, false);
-        assert_eq!(grid.visible_rows, vec![0, 2]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 2]);
         grid.selection.click_cell(0, 0, false, false);
         grid.set_tolerance(0.1);
-        assert_eq!(grid.visible_rows, vec![2]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![2]);
         assert_eq!(grid.selection, CellSelection::default());
         assert_eq!(grid.copy_selected_text(CopyMode::LeftOnly, true), None);
     }
@@ -7691,13 +11010,13 @@ mod tests {
         grid.replace_data(DiffData::build(make(), make()));
         assert!(grid.visible_rows.is_empty());
         grid.clear_filter(&key);
-        assert_eq!(grid.visible_rows, vec![0, 1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1]);
 
         grid.apply_filter(key.clone(), HashSet::new(), options.len(), false);
         assert!(grid.visible_rows.is_empty());
         grid.apply_filter(key.clone(), HashSet::from(["1".into(), "2".into()]), options.len(), false);
         assert!(!grid.is_filtered(&key));
-        assert_eq!(grid.visible_rows, vec![0, 1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1]);
     }
 
     #[test]
@@ -7712,7 +11031,7 @@ mod tests {
             ("VAL", vec![Cell::Number(1.), Cell::Number(9.), Cell::Number(3.)]),
         ]);
         let mut grid = test_grid(DiffData::build(left, right));
-        assert_eq!(grid.visible_rows, vec![0, 1, 2, 3]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
 
         // Filter row status to changed + left-only
         let status_opts = grid.filter_options(&FilterKey::RowStatus);
@@ -7726,7 +11045,7 @@ mod tests {
             status_opts.len(),
             false,
         );
-        assert_eq!(grid.visible_rows, vec![1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![1]);
         assert_eq!(grid.active_filter_count(), 1);
 
         // Cascading SITE options only reflect rows matching RowStatus filter
@@ -7739,7 +11058,7 @@ mod tests {
         let old_col_key = FilterKey::Column("OLD_COL".into());
         grid.apply_filter(old_col_key.clone(), HashSet::from(["20".to_owned()]), 1, true);
         assert_eq!(grid.active_filter_count(), 2);
-        assert_eq!(grid.visible_rows, vec![1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![1]);
 
         let updated_left = dataset([
             ("SITE", vec![Cell::Text("S1".into()), Cell::Text("S1".into())]),
@@ -7752,16 +11071,16 @@ mod tests {
         grid.replace_data(DiffData::build(updated_left, updated_right));
         assert!(!grid.is_filtered(&old_col_key));
         assert!(grid.is_filtered(&FilterKey::RowStatus));
-        assert_eq!(grid.visible_rows, vec![1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![1]);
 
         // Clearing single filter and all filters restores all rows
         grid.clear_filter(&FilterKey::RowStatus);
-        assert_eq!(grid.visible_rows, vec![0, 1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(grid.active_filter_count(), 0);
         grid.apply_filter(FilterKey::RowStatus, HashSet::from(["~ 变更行".to_owned()]), 2, false);
-        assert_eq!(grid.visible_rows, vec![1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![1]);
         grid.clear_all_filters();
-        assert_eq!(grid.visible_rows, vec![0, 1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(grid.active_filter_count(), 0);
     }
 
@@ -7881,7 +11200,7 @@ mod tests {
             2,
             false,
         );
-        assert_eq!(grid.visible_rows, vec![0, 1, 2, 3]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
 
         // Tolerance 1e-6 hides the 5e-7 difference, keeps 1e-5, missing tag, and mixed types.
         grid.set_tolerance(1e-6);
@@ -7894,13 +11213,13 @@ mod tests {
         assert_eq!(grid.data.changed_cells, 3);
         assert_eq!(grid.data.changed_rows, 3);
         assert_eq!(grid.data.columns[0].changed_cells, 3);
-        assert_eq!(grid.visible_rows, vec![1, 2, 3]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![1, 2, 3]);
 
         // Resetting tolerance back to exact (0.0) restores all 4 diffs.
         grid.set_tolerance(0.0);
         assert_eq!(grid.data.cell_diff(0, 0), CellDiff::Changed);
         assert_eq!(grid.data.changed_cells, 4);
-        assert_eq!(grid.visible_rows, vec![0, 1, 2, 3]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
 
         // Exact boundary |a - b| == tolerance is NOT considered equal (strict `<`).
         let boundary = DiffData::build_with_tolerance(
@@ -7919,6 +11238,8 @@ mod tests {
         let fixed51 = SasFormat::from_parts(None, 5, 1);
 
         let left = Dataset {
+            metadata: None,
+            variables: Vec::new(),
             names: vec!["ADT".into(), "ATM".into(), "AVAL".into()],
             formats: vec![yymmdd10.clone(), time5.clone(), fixed51.clone()],
             columns: vec![
@@ -7929,6 +11250,8 @@ mod tests {
             rows: 2,
         };
         let right = Dataset {
+            metadata: None,
+            variables: Vec::new(),
             names: vec!["ADT".into(), "ATM".into(), "AVAL".into()],
             formats: vec![date9.clone(), time5.clone(), fixed51.clone()],
             columns: vec![
@@ -8313,7 +11636,7 @@ mod tests {
             2,
             false,
         );
-        assert_eq!(grid.visible_rows, vec![0]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0]);
 
         // Hide VAL: drops its filter, excludes it from diff & row status, updates visible_cols.
         assert!(grid.set_column_hidden("VAL", true));
@@ -8325,10 +11648,10 @@ mod tests {
         assert_eq!(grid.data.changed_rows, 0);
         assert_eq!(grid.data.row_diff(0), RowDiff::Same);
         assert_eq!(grid.data.diff_count, 4);
-        assert_eq!(grid.visible_rows, Vec::<usize>::new()); // Row 0 is no longer changed.
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), Vec::<usize>::new()); // Row 0 is no longer changed.
 
         grid.clear_all_filters();
-        assert_eq!(grid.visible_rows, vec![0, 1]);
+        assert_eq!(grid.visible_rows.iter().collect::<Vec<_>>(), vec![0, 1]);
 
         // Hide both one-sided columns -> datasets are completely equal.
         assert!(grid.set_column_hidden("L_ONLY", true));
@@ -8392,7 +11715,7 @@ mod tests {
             assert_eq!(options[1].count, 50);
             grid.apply_filter(FilterKey::RowStatus, HashSet::from(["~ 变更行".into()]), options.len(), false);
             assert_eq!(grid.visible_rows.len(), 550);
-            assert!(grid.visible_rows.iter().all(|&row| grid.data.cell_diff(row, 0) == CellDiff::Changed));
+            assert!(grid.visible_rows.iter().all(|row| grid.data.cell_diff(row, 0) == CellDiff::Changed));
         }
     }
 
@@ -8517,7 +11840,7 @@ mod tests {
             ("ID", vec![Cell::Number(1.), Cell::Number(3.)]),
             ("VAL", vec![Cell::Text("a".into()), Cell::Text("new".into())]),
         ]);
-        let core = Rc::new(RefCell::new(GridCore::new(DiffData::build(left, right))));
+        let core = Rc::new(RefCell::new(test_grid(DiffData::build(left, right))));
         let split_left = Grid::new(
             core.clone(),
             GridPane::SplitLeft,
