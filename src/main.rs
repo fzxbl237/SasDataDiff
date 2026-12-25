@@ -468,14 +468,20 @@ fn pair_unmatched_hunk(
         }
         return;
     }
+    // Exhausting the Myers budget does not imply every fallback pair differs.
+    let paired = |lr, rr| AlignedRow {
+        left: Some(lr),
+        right: Some(rr),
+        diff: if rows_equal_on(left, right, lr, rr, shared_cols, tolerance) {
+            RowDiff::Same
+        } else {
+            RowDiff::Changed
+        },
+    };
     if m == n || m.saturating_mul(n) > 4096 {
         let common = m.min(n);
         for i in 0..common {
-            out.push(AlignedRow {
-                left: Some(l0 + i),
-                right: Some(r0 + i),
-                diff: RowDiff::Changed,
-            });
+            out.push(paired(l0 + i, r0 + i));
         }
         for i in common..m {
             out.push(AlignedRow {
@@ -528,11 +534,7 @@ fn pair_unmatched_hunk(
                 neg_inf
             };
             if pair_score >= skip_score {
-                out.push(AlignedRow {
-                    left: Some(l0 + i),
-                    right: Some(r0 + j),
-                    diff: RowDiff::Changed,
-                });
+                out.push(paired(l0 + i, r0 + j));
                 i += 1;
                 j += 1;
             } else {
@@ -583,11 +585,7 @@ fn pair_unmatched_hunk(
                 neg_inf
             };
             if pair_score >= skip_score {
-                out.push(AlignedRow {
-                    left: Some(l0 + i),
-                    right: Some(r0 + j),
-                    diff: RowDiff::Changed,
-                });
+                out.push(paired(l0 + i, r0 + j));
                 i += 1;
                 j += 1;
             } else {
@@ -892,6 +890,28 @@ impl DiffData {
         self.columns.len().saturating_sub(self.hidden_columns.len())
     }
 
+    fn has_visible_shared_columns(&self) -> bool {
+        self.visible_column_count() > self.left_only_cols + self.right_only_cols
+    }
+
+    fn agreement_label(&self) -> Option<&'static str> {
+        if !self.has_visible_shared_columns()
+            || self.diff_count != 0
+            || self.left_only_cols != 0
+            || self.right_only_cols != 0
+            || self.left_only_rows != 0
+            || self.right_only_rows != 0
+        {
+            return None;
+        }
+        Some(match (self.hidden_column_count() > 0, self.numeric_tolerance > 0.0) {
+            (true, true) => "可见列在数值容差内一致",
+            (true, false) => "可见列一致",
+            (false, true) => "数值容差内一致",
+            (false, false) => "完全一致",
+        })
+    }
+
     fn set_column_hidden(&mut self, upper: &str, hidden: bool) -> bool {
         if !self.col_index_by_upper.contains_key(upper) {
             return false;
@@ -909,6 +929,9 @@ impl DiffData {
 
     fn set_hidden_columns(&mut self, mut hidden: HashSet<String>) {
         hidden.retain(|upper| self.col_index_by_upper.contains_key(upper));
+        if self.hidden_columns == hidden {
+            return;
+        }
         self.hidden_columns = hidden;
         self.recompute_diffs();
     }
@@ -1084,6 +1107,7 @@ impl DiffData {
             RowDiff::Changed => "~ 变更行",
             RowDiff::LeftOnly => "- 仅左行",
             RowDiff::RightOnly => "+ 仅右行",
+            RowDiff::Same if !self.has_visible_shared_columns() => "未比较行",
             RowDiff::Same => "无差异行",
         }
     }
@@ -1647,18 +1671,6 @@ impl FilterMatchMode {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct FilterState {
-    /// Lowercased selected values. Empty means no filter.
-    values: HashSet<String>,
-}
-
-impl FilterState {
-    fn active(&self) -> bool {
-        !self.values.is_empty()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FilterOption {
     value: String,
@@ -2145,7 +2157,8 @@ struct GridCore {
     data: DiffData,
     visible_rows: Vec<usize>,
     visible_cols: Vec<usize>,
-    filters: HashMap<FilterKey, FilterState>,
+    /// Lowercased values. An absent key accepts all rows; an empty set accepts none.
+    filters: HashMap<FilterKey, HashSet<String>>,
     open_filter_key: Option<FilterKey>,
     selection: CellSelection,
 }
@@ -2377,14 +2390,17 @@ impl GridCore {
     }
 
     fn row_passes(&self, source_row: usize, skip: Option<&FilterKey>) -> bool {
-        for (key, filter) in &self.filters {
-            if skip == Some(key) || !filter.active() {
+        for (key, values) in &self.filters {
+            if skip == Some(key) {
                 continue;
+            }
+            if values.is_empty() {
+                return false;
             }
             let Some(value) = self.data.filter_value_for_key(source_row, key) else {
                 continue;
             };
-            if !filter.values.contains(&value.to_lowercase()) {
+            if !values.contains(&value.to_lowercase()) {
                 return false;
             }
         }
@@ -2437,11 +2453,11 @@ impl GridCore {
     }
 
     fn is_filtered(&self, key: &FilterKey) -> bool {
-        self.filters.get(key).is_some_and(FilterState::active)
+        self.filters.contains_key(key)
     }
 
     fn active_filter_count(&self) -> usize {
-        self.filters.values().filter(|f| f.active()).count()
+        self.filters.len()
     }
 
     fn apply_filter(
@@ -2451,10 +2467,10 @@ impl GridCore {
         total_options: usize,
         had_search: bool,
     ) {
-        if selected.is_empty() || (!had_search && selected.len() == total_options) {
+        if !had_search && total_options > 0 && selected.len() == total_options {
             self.filters.remove(&key);
         } else {
-            self.filters.insert(key, FilterState { values: selected });
+            self.filters.insert(key, selected);
         }
         self.selection.clear();
         self.rebuild_view();
@@ -2474,6 +2490,7 @@ impl GridCore {
 
     fn set_tolerance(&mut self, tolerance: f64) {
         self.data.set_tolerance(tolerance);
+        self.selection.clear();
         self.rebuild_view();
     }
 
@@ -2481,6 +2498,7 @@ impl GridCore {
         let prev_hidden = std::mem::take(&mut self.data.hidden_columns);
         data.set_hidden_columns(prev_hidden);
         self.data = data;
+        self.selection.clear();
         self.filters.retain(|key, _| match key {
             FilterKey::RowStatus => true,
             FilterKey::Column(upper) => {
@@ -3510,17 +3528,16 @@ fn download_asset(asset: &ReleaseAsset, progress: &AtomicU64) -> Result<PathBuf,
     Ok(destination)
 }
 
-fn staged_executable_path() -> PathBuf {
-    update_temp_dir().join(if cfg!(windows) { "sas-data-diff.exe" } else { "sas-data-diff" })
-}
-
 fn stage_executable(downloaded: &Path, expected_name: &str) -> Result<PathBuf, String> {
     let extension = downloaded
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let staged = staged_executable_path();
+    // A direct download can already be named sas-data-diff.exe.
+    let dir = downloaded.with_file_name("staged");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建更新暂存目录：{error}"))?;
+    let staged = dir.join(if cfg!(windows) { "sas-data-diff.exe" } else { "sas-data-diff" });
     let _ = std::fs::remove_file(&staged);
     if extension == "zip" {
         extract_executable_from_zip(downloaded, expected_name, &staged)?;
@@ -4036,13 +4053,9 @@ impl App {
                 self.tolerance_error = None;
                 self.numeric_tolerance = tolerance;
                 if changed {
-                    if self.filter_popup.is_some() {
-                        self.close_filter_popup(cx);
-                    }
                     if let Some(grids) = &self.grids {
                         grids.core.borrow_mut().set_tolerance(tolerance);
-                        grids.refresh_all(cx);
-                        self.revalidate_selected_cell(cx);
+                        self.refresh_after_rebuild(cx);
                     }
                 }
             }
@@ -4059,13 +4072,9 @@ impl App {
         self.tolerance_error = None;
         if self.numeric_tolerance != 0.0 {
             self.numeric_tolerance = 0.0;
-            if self.filter_popup.is_some() {
-                self.close_filter_popup(cx);
-            }
             if let Some(grids) = &self.grids {
                 grids.core.borrow_mut().set_tolerance(0.0);
-                grids.refresh_all(cx);
-                self.revalidate_selected_cell(cx);
+                self.refresh_after_rebuild(cx);
             }
         }
         cx.notify();
@@ -4405,17 +4414,7 @@ impl App {
         let Some(grids) = &self.grids else { return };
         let changed = grids.core.borrow_mut().set_column_hidden(upper, hidden);
         if changed {
-            grids.refresh_all(cx);
-            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
-            if hidden
-                && self
-                    .filter_popup
-                    .as_ref()
-                    .is_some_and(|p| matches!(&p.key, FilterKey::Column(col) if col == upper))
-            {
-                self.close_filter_popup(cx);
-            }
-            self.revalidate_selected_cell(cx);
+            self.refresh_after_rebuild(cx);
             cx.notify();
         }
     }
@@ -4425,9 +4424,7 @@ impl App {
         let hidden_count = grids.core.borrow_mut().hide_selected_columns();
         self.cell_menu = None;
         if hidden_count > 0 {
-            grids.refresh_all(cx);
-            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
-            self.revalidate_selected_cell(cx);
+            self.refresh_after_rebuild(cx);
         }
         cx.notify();
     }
@@ -4436,9 +4433,7 @@ impl App {
         let Some(grids) = &self.grids else { return };
         let changed = grids.core.borrow_mut().show_all_columns();
         if changed {
-            grids.refresh_all(cx);
-            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
-            self.revalidate_selected_cell(cx);
+            self.refresh_after_rebuild(cx);
             cx.notify();
         }
     }
@@ -4471,9 +4466,7 @@ impl App {
             .borrow_mut()
             .set_columns_hidden_batch(&matching, all_visible);
         if changed {
-            grids.refresh_all(cx);
-            grids.sync_focus_for(self.view_mode, self.active_pane, cx);
-            self.revalidate_selected_cell(cx);
+            self.refresh_after_rebuild(cx);
             cx.notify();
         }
     }
@@ -4758,10 +4751,10 @@ impl App {
                     .unwrap_or_else(|| upper.clone()),
             };
             let options = core.filter_options(&key);
-            let checked = match core.filters.get(&key).filter(|f| f.active()) {
-                Some(filter) => options
+            let checked = match core.filters.get(&key) {
+                Some(values) => options
                     .iter()
-                    .filter(|opt| filter.values.contains(&opt.key))
+                    .filter(|opt| values.contains(&opt.key))
                     .map(|opt| opt.key.clone())
                     .collect(),
                 None => options.iter().map(|opt| opt.key.clone()).collect(),
@@ -4833,8 +4826,7 @@ impl App {
                 core.open_filter_key = None;
                 core.apply_filter(key, selected, total, had_search);
             }
-            grids.refresh_all(cx);
-            self.revalidate_selected_cell(cx);
+            self.refresh_after_rebuild(cx);
         }
         cx.notify();
     }
@@ -4849,7 +4841,7 @@ impl App {
                 core.open_filter_key = None;
                 core.clear_filter(&popup.key);
             }
-            grids.refresh_all(cx);
+            self.refresh_after_rebuild(cx);
         }
         cx.notify();
     }
@@ -4864,7 +4856,7 @@ impl App {
                 core.open_filter_key = None;
                 core.clear_all_filters();
             }
-            grids.refresh_all(cx);
+            self.refresh_after_rebuild(cx);
         }
         cx.notify();
     }
@@ -4911,16 +4903,19 @@ impl App {
         cx.notify();
     }
 
-    fn revalidate_selected_cell(&mut self, _cx: &GpuiApp) {
-        let Some((row, col)) = self.selected_cell else { return };
-        let keep = self.grids.as_ref().is_some_and(|grids| {
-            let core = grids.core.borrow();
-            col < core.data.columns.len()
-                && !core.data.is_column_hidden(col)
-                && core.visible_rows.binary_search(&row).is_ok()
-        });
-        if !keep {
-            self.selected_cell = None;
+    fn refresh_after_rebuild(&mut self, cx: &mut Context<Self>) {
+        // View indices and cached filter options belong to the previous alignment.
+        self.selected_cell = None;
+        self.cell_menu = None;
+        self.copy_feedback = None;
+        if self.filter_popup.is_some() {
+            self.close_filter_popup(cx);
+        }
+        if let Some(grids) = &self.grids {
+            for table in [&grids.unified, &grids.split_left, &grids.split_right] {
+                table.update(cx, clear_table_focus_only);
+            }
+            grids.refresh_all(cx);
         }
     }
 
@@ -5049,21 +5044,7 @@ impl App {
                         }
                         if same_paths && let Some(grids) = &this.grids {
                             grids.core.borrow_mut().replace_data(data);
-                            grids.refresh_all(cx);
-                            this.revalidate_selected_cell(cx);
-                            let close_popup = this.filter_popup.as_ref().is_some_and(|popup| {
-                                match &popup.key {
-                                    FilterKey::RowStatus => false,
-                                    FilterKey::Column(upper) => this.grids.as_ref().is_some_and(|g| {
-                                        let core = g.core.borrow();
-                                        !core.data.col_index_by_upper.contains_key(upper)
-                                            || core.data.is_upper_hidden(upper)
-                                    }),
-                                }
-                            });
-                            if close_popup {
-                                this.close_filter_popup(cx);
-                            }
+                            this.refresh_after_rebuild(cx);
                         } else {
                             let app_handle = cx.entity().downgrade();
                             let on_open_filter: FilterOpenHandler = Rc::new(move |key, pos, window, cx| {
@@ -6885,16 +6866,15 @@ fn diff_summary_bar(
         }
         _ => {}
     }
-    if data.diff_count == 0
-        && data.left_only_cols == 0
-        && data.right_only_cols == 0
-        && data.left_only_rows == 0
-        && data.right_only_rows == 0
-    {
+    if let Some(label) = data.agreement_label() {
         bar = bar
-            .child(diff_pill("✓ 完全一致", palette.added_bg, palette.added_fg))
+            .child(diff_pill(format!("✓ {label}"), palette.added_bg, palette.added_fg))
             .child(div().text_color(muted).child(format!("共 {} 行 · {} 列", data.rows(), visible_cols)));
     } else {
+        if !data.has_visible_shared_columns() {
+            let reason = if visible_cols == 0 { "无可见列" } else { "无可见共同列" };
+            bar = bar.child(diff_pill(format!("{reason}，未比较值"), colors.muted, muted));
+        }
         if data.changed_cells > 0 {
             bar = bar.child(diff_pill(format!("~ {} 处值变更", data.changed_cells), palette.changed_bg, palette.changed_fg));
         }
@@ -7674,6 +7654,53 @@ mod tests {
     }
 
     #[test]
+    fn reload_and_tolerance_changes_discard_stale_selection() {
+        let make = |values: &[f64]| dataset([("X", values.iter().copied().map(Cell::Number).collect())]);
+        let mut grid = test_grid(DiffData::build(make(&[1., 2.]), make(&[1., 2.])));
+        grid.selection.select_single(1, 0);
+        assert_eq!(grid.copy_selected_text(CopyMode::Display, false), Some(("2".into(), 1)));
+        grid.replace_data(DiffData::build(make(&[0., 1., 2.]), make(&[0.01, 1., 3.])));
+        assert_eq!(grid.selection, CellSelection::default());
+        assert_eq!(grid.copy_selected_text(CopyMode::Display, false), None);
+
+        grid.apply_filter(FilterKey::RowStatus, HashSet::from(["~ 变更行".into()]), 2, false);
+        assert_eq!(grid.visible_rows, vec![0, 2]);
+        grid.selection.click_cell(0, 0, false, false);
+        grid.set_tolerance(0.1);
+        assert_eq!(grid.visible_rows, vec![2]);
+        assert_eq!(grid.selection, CellSelection::default());
+        assert_eq!(grid.copy_selected_text(CopyMode::LeftOnly, true), None);
+    }
+
+    #[test]
+    fn empty_filter_matches_nothing_until_cleared() {
+        let make = || dataset([("X", vec![Cell::Number(1.), Cell::Number(2.)])]);
+        let mut grid = test_grid(DiffData::build(make(), make()));
+        let key = FilterKey::Column("X".into());
+        let options = grid.filter_options(&key);
+        let selected = options.iter()
+            .filter(|opt| FilterMatchMode::Contains.matches(&opt.value, "missing"))
+            .map(|opt| opt.key.clone())
+            .collect();
+        grid.apply_filter(key.clone(), selected, options.len(), true);
+        assert!(grid.visible_rows.is_empty());
+        assert_eq!(grid.active_filter_count(), 1);
+        assert!(grid.is_filtered(&key));
+        assert_eq!(grid.filter_options(&key), options);
+        assert!(grid.filter_options(&FilterKey::RowStatus).is_empty());
+        grid.replace_data(DiffData::build(make(), make()));
+        assert!(grid.visible_rows.is_empty());
+        grid.clear_filter(&key);
+        assert_eq!(grid.visible_rows, vec![0, 1]);
+
+        grid.apply_filter(key.clone(), HashSet::new(), options.len(), false);
+        assert!(grid.visible_rows.is_empty());
+        grid.apply_filter(key.clone(), HashSet::from(["1".into(), "2".into()]), options.len(), false);
+        assert!(!grid.is_filtered(&key));
+        assert_eq!(grid.visible_rows, vec![0, 1]);
+    }
+
+    #[test]
     fn excel_filter_cascades_across_columns_and_row_status() {
         let left = dataset([
             ("SITE", vec![Cell::Text("S1".into()), Cell::Text("S1".into()), Cell::Text("S2".into()), Cell::Text("S2".into())]),
@@ -7779,6 +7806,21 @@ mod tests {
     }
 
     #[test]
+    fn direct_exe_staging_preserves_same_named_download() {
+        let dir = std::env::temp_dir().join(format!("sas-data-diff-exe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let downloaded = dir.join("sas-data-diff.exe");
+        for bytes in [b"MZ-first".as_slice(), b"MZ-next"] {
+            std::fs::write(&downloaded, bytes).unwrap();
+            let staged = stage_executable(&downloaded, "sas-data-diff.exe").unwrap();
+            assert_ne!(staged.parent(), downloaded.parent());
+            assert_eq!(std::fs::read(&downloaded).unwrap(), bytes);
+            assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn extracts_executable_from_update_zip() {
         use std::io::Write as _;
 
@@ -7796,6 +7838,9 @@ mod tests {
         let destination = dir.join("staged.exe");
         extract_executable_from_zip(&archive, "sas-data-diff.exe", &destination).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"MZ-new-binary");
+        let staged = stage_executable(&archive, "sas-data-diff.exe").unwrap();
+        assert_eq!(std::fs::read(staged).unwrap(), b"MZ-new-binary");
+        assert!(archive.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8207,6 +8252,34 @@ mod tests {
     }
 
     #[test]
+    fn agreement_requires_visible_shared_columns_and_reports_scope() {
+        let make = |value| dataset([("ID", vec![Cell::Number(1.)]), ("X", vec![Cell::Number(value)])]);
+        let mut diff = DiffData::build(make(2.), make(2.01));
+        assert_eq!(diff.agreement_label(), None);
+        diff.set_column_hidden("X", true);
+        assert_eq!(diff.agreement_label(), Some("可见列一致"));
+        diff.set_column_hidden("ID", true);
+        assert_eq!(diff.visible_column_count(), 0);
+        assert!(!diff.has_visible_shared_columns());
+        assert_eq!(diff.agreement_label(), None);
+        assert_eq!(diff.row_status_label(0), "未比较行");
+        diff.set_tolerance(0.1);
+        assert_eq!(diff.agreement_label(), None);
+        diff.set_column_hidden("X", false);
+        assert_eq!(diff.agreement_label(), Some("可见列在数值容差内一致"));
+        assert_eq!(diff.row_status_label(0), "无差异行");
+        diff.show_all_columns();
+        assert_eq!(diff.agreement_label(), Some("数值容差内一致"));
+        diff.set_tolerance(0.);
+        assert_eq!(diff.agreement_label(), None);
+        assert_eq!(DiffData::build(make(2.), make(2.)).agreement_label(), Some("完全一致"));
+
+        let disjoint = DiffData::build(dataset([("A", vec![])]), dataset([("B", vec![])]));
+        assert!(!disjoint.has_visible_shared_columns());
+        assert_eq!(disjoint.agreement_label(), None);
+    }
+
+    #[test]
     fn hidden_columns_are_excluded_from_diff_view_filters_and_copy() {
         let left = dataset([
             ("ID", vec![Cell::Number(1.), Cell::Number(2.)]),
@@ -8297,6 +8370,30 @@ mod tests {
         assert_eq!(grid.data.diff_count, 1);
         assert_eq!(grid.data.changed_cells, 1);
         assert_eq!(grid.data.row_diff(0), RowDiff::Changed);
+    }
+
+    #[test]
+    fn fallback_pairs_use_actual_cell_diffs_for_row_status_and_filtering() {
+        let make = |other, middle| {
+            let values = (0..600)
+                .map(|i| Cell::Number(if (250..300).contains(&i) { middle } else { other }))
+                .collect();
+            dataset([("X", values)])
+        };
+        for (middle, tolerance) in [(3.0, 0.0), (3.0001, 0.001)] {
+            let diff = DiffData::build_with_tolerance(make(1., 3.), make(2., middle), tolerance);
+            assert_eq!(diff.rows(), 600);
+            assert_eq!(diff.changed_cells, 550);
+            assert_eq!(diff.changed_rows, 550);
+            assert!((250..300).all(|row| diff.row_diff(row) == RowDiff::Same));
+            let mut grid = test_grid(diff);
+            let options = grid.filter_options(&FilterKey::RowStatus);
+            assert_eq!(options[0].count, 550);
+            assert_eq!(options[1].count, 50);
+            grid.apply_filter(FilterKey::RowStatus, HashSet::from(["~ 变更行".into()]), options.len(), false);
+            assert_eq!(grid.visible_rows.len(), 550);
+            assert!(grid.visible_rows.iter().all(|&row| grid.data.cell_diff(row, 0) == CellDiff::Changed));
+        }
     }
 
     #[test]
